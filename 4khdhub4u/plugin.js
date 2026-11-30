@@ -262,6 +262,14 @@
       var href = attr(tag, 'href'), label = text(anchor);
       var pixel = href.match(/^https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)\/?(?:\?.*)?$/i);
       if (pixel && /pixel/i.test(label)) { pixels.push(pixel[1]); return; }
+      // Some files expose a direct worker-backed video, but no FSL mirror.
+      // Keep it as a clearly labelled fallback, after the requested servers.
+      if (/^Download\s+File\b/i.test(label) && /\.(?:mkv|mp4|webm)\s*$/i.test(title) &&
+          /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\/[A-Za-z0-9:._%\/-]+(?:\?[^\s]*)?$/i.test(href)) {
+        var displayedSize = (label.match(/\b[\d.]+\s*(?:TB|GB|MB|KB)\b/i) || [])[0] || size;
+        results.push({ url: href, source: 'HubCloud Direct', rank: 4, quality: resolution, size: displayedSize });
+        return;
+      }
       if (!/^https:\/\/[a-z0-9-]+\.r2\.cloudflarestorage\.com\//i.test(href)) return;
       if (/FSL\s*(?:SERVER\s*)?V\s*2|FSLV2/i.test(label)) {
         results.push({ url: href, source: 'FSLV2 Server', rank: 2, quality: resolution, size: size });
