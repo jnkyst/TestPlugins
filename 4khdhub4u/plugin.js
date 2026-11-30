@@ -67,8 +67,9 @@
       'User-Agent': 'Mozilla/5.0',
       'Accept': 'text/html,application/xhtml+xml'
     });
-    if (!response || (response.status && (response.status < 200 || response.status >= 400))) {
-      throw new Error('HTTP request failed: ' + (response && response.status));
+    var status = response && (response.statusCode || response.status || response.code);
+    if (!response || (status && (status < 200 || status >= 400))) {
+      throw new Error('HTTP request failed: ' + status);
     }
     return String(response.body || '');
   }
@@ -256,18 +257,22 @@
     if (!generator) throw new Error('HubCloud download link not found');
     var page = await get(decode(generator[0]));
     var anchors = page.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
-    var results = [], pixels = [];
+    var results = [], pixels = [], speedLinks = [];
     anchors.forEach(function (anchor) {
       var tag = (anchor.match(/^<a\b[^>]*>/i) || [])[0] || '';
       var href = attr(tag, 'href'), label = text(anchor);
       var pixel = href.match(/^https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)\/?(?:\?.*)?$/i);
       if (pixel && /pixel/i.test(label)) { pixels.push(pixel[1]); return; }
+      if (/server\s*:\s*10\s*gbps/i.test(label) &&
+          /^https:\/\/(?:gpdl|pixel)\.hubcloud\.(?:mov|pw|cx)\/\?id=[a-f0-9:]+$/i.test(href)) {
+        speedLinks.push(href); return;
+      }
       // Some files expose a direct worker-backed video, but no FSL mirror.
       // Keep it as a clearly labelled fallback, after the requested servers.
       if (/^Download\s+File\b/i.test(label) && /\.(?:mkv|mp4|webm)\s*$/i.test(title) &&
           /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\/[A-Za-z0-9:._%\/-]+(?:\?[^\s]*)?$/i.test(href)) {
         var displayedSize = (label.match(/\b[\d.]+\s*(?:TB|GB|MB|KB)\b/i) || [])[0] || size;
-        results.push({ url: href, source: 'HubCloud Direct', rank: 4, quality: resolution, size: displayedSize });
+        results.push({ url: href, source: 'HubCloud Direct', rank: 5, quality: resolution, size: displayedSize });
         return;
       }
       if (!/^https:\/\/[a-z0-9-]+\.r2\.cloudflarestorage\.com\//i.test(href)) return;
@@ -286,7 +291,21 @@
         results.push({ url: 'https://pixeldrain.dev/api/file/' + pixels[i], source: 'Pixel Server', rank: 3, quality: resolution, size: pixelSize });
       } catch (error) { console.error('Pixel Server metadata unavailable: ' + String(error)); }
     }
-    if (!results.length) throw new Error('No supported FSL or Pixel Server video URL found');
+    // The 10Gbps button redirects to a link-generator page whose final URL
+    // carries the Google video URL in its link parameter. No remote JS runs.
+    for (var j = 0; j < Math.min(speedLinks.length, 2); j++) {
+      try {
+        var response = await http_get(speedLinks[j], { 'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html' });
+        var finalUrl = String(response && (response.finalUrl || response.final_url || response.url) || '');
+        if (!/^https:\/\/(?:www\.)?cryptonewz\.online\/dl\.php\?/i.test(finalUrl)) continue;
+        var param = finalUrl.match(/[?&]link=([^&]+)/i);
+        if (!param) continue;
+        var direct = decodeURIComponent(param[1]);
+        if (!/^https:\/\/(?:[a-z0-9-]+\.)+googleusercontent\.com\//i.test(direct)) continue;
+        results.push({ url: direct, source: 'HubCloud 10Gbps', rank: 4, quality: resolution, size: size });
+      } catch (error) { console.error('HubCloud 10Gbps unavailable: ' + String(error)); }
+    }
+    if (!results.length) throw new Error('No supported FSL, Pixel or direct video URL found');
     return results;
   }
 
