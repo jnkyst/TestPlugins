@@ -1364,23 +1364,44 @@ log(tag + ': series post -> no episode file');
 return [];
 }
 
-var files = index[keys[0]].slice(0, 4);
+// One HUBLinks entry can carry the whole ladder (480p, 720p, 1080p,
+// 2160p and their HEVC copies) under ids that do not name their
+// quality, so a single file is not enough to know what the episode
+// has. Four are resolved first; the rest only when the ladder is still
+// incomplete, because a burst of nine chains is slower than four.
+var files = index[keys[0]].slice(0, 12);
 var wanted = keys[0].split(':').map(Number);
 
 log(tag + ': series post -> episode ' + wanted[1] +
 ' with ' + files.length + ' file(s)');
 
-var streams = (
-await Promise.all(
-files.map(function (file) {
+function resolveFiles(list) {
+return Promise.all(
+list.map(function (file) {
 return resolveStreams(file, qualityOf(html), 0).then(null, function (error) {
 reportError('episode file failed: ' + String(error.message || error));
 
 return [];
 });
 })
-)
-).reduce(function (all, list) { return all.concat(list); }, []);
+).then(function (lists) {
+return lists.reduce(function (all, rows) { return all.concat(rows); }, []);
+});
+}
+
+// 2160p + 1080p + 720p: nothing better can be hiding in the rest.
+function ladderComplete(rows) {
+var best = rows.map(function (row) { return qualityRank(row.quality); });
+var has = function (rank) { return best.indexOf(rank) >= 0; };
+
+return has(2160) && has(1080) && has(720);
+}
+
+var streams = await resolveFiles(files.slice(0, 4));
+
+if (files.length > 4 && !ladderComplete(streams)) {
+streams = streams.concat(await resolveFiles(files.slice(4)));
+}
 
 return streams.filter(function (stream) {
 var label = String((stream && stream.source) || '').match(/S(\d{1,2})E(\d{1,3})/i);
@@ -1699,6 +1720,24 @@ reportError('hblinks lookup failed: ' + String(error.message || error));
 }
 
 var fileIndex = {};
+var ownIndex = {};
+
+// HUBLinks mirrors the site, not this post: it can list episodes this
+// post has not released yet ("Dark (Season 1) | [Episode - 1]" while
+// HUBLinks already carries seven). Its files are used for the episodes
+// the post and the player do list, but it never adds an episode of its
+// own.
+[blockIndex, packIndex].forEach(function (index) {
+Object.keys(index).forEach(function (key) {
+var files = index[key] || [];
+
+if (!ownIndex[key]) ownIndex[key] = [];
+
+files.forEach(function (file) {
+if (ownIndex[key].indexOf(file) < 0) ownIndex[key].push(file);
+});
+});
+});
 
 // Every source is merged, not just the first one that knows the
 // episode: the Drive links next to the episode on the post, the pack
@@ -1771,15 +1810,19 @@ files
 
 // Episodes that only exist as HubDrive files: the older episodes of a
 // post that links them through ad-gated hosts, or a show the player
-// does not list at all. They are added to the list, not swapped in.
-Object.keys(fileIndex).forEach(function (key) {
+// does not list at all. They are added to the list, not swapped in –
+// and only from the post itself, unless nothing else named a single
+// episode.
+var extraIndex = list.length ? ownIndex : fileIndex;
+
+Object.keys(extraIndex).forEach(function (key) {
 var numbers = key.split(':');
 
 if (seen[key]) return;
 
 seen[key] = true;
 
-var files = bestFirst(fileIndex[key]);
+var files = bestFirst(extraIndex[key]);
 
 // The best file is the episode URL; the rest come from the cache.
 EPISODE_FILES[files[0]] = files;
