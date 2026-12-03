@@ -27,8 +27,29 @@
             : '';
     }
 
+    // The configured baseUrl is a directory/portal host, so content pages
+    // live on other hosts. Every host already seen is remembered here so
+    // links stay valid even when the site rotates its domain.
+    var knownHosts = [];
+
+    function rememberHost(url) {
+        var host = hostOf(url);
+        if (host && knownHosts.indexOf(host) < 0) knownHosts.push(host);
+        return host;
+    }
+
     function baseHost() {
         return hostOf(base());
+    }
+
+    function isKnownHost(url) {
+        var host = hostOf(url);
+        if (!host) return false;
+        if (host === baseHost()) return true;
+        if (knownHosts.indexOf(host) >= 0) return true;
+
+        // Any VegaMovies content domain, whichever mirror is active now.
+        return /(?:^|\.)vegamovies\.[a-z0-9.-]+$/i.test(host);
     }
 
     function decode(value) {
@@ -70,15 +91,15 @@
 
     function normalizeVegaUrl(url) {
         var value = String(url || '').trim();
-        var host = hostOf(value);
+        var root = siteRoot();
 
-        // Accept saved links from older VegaMovies mirrors and convert them
-        // to the currently configured baseUrl. Other hosts are left intact.
-        if (
-            host === baseHost() ||
-            /^vegamovies\.[a-z0-9.-]+$/i.test(host)
-        ) {
-            return value.replace(/^https?:\/\/[^/]+/i, base());
+        if (!/^https?:\/\//i.test(value)) return value;
+
+        // Saved VegaMovies links (old mirror domain, or the portal host) are
+        // re-pointed at the resolved content host. Links on other hosts are
+        // left untouched so episode payloads keep working after a rotation.
+        if (isKnownHost(value) && value.indexOf(root) !== 0) {
+            return value.replace(/^https?:\/\/[^/]+/i, root);
         }
 
         return value;
@@ -100,6 +121,149 @@
         }
 
         return url ? base() + '/' + url : '';
+    }
+
+    // =====================================
+    // HOLLYWOOD SECTION / DOMAIN RESOLUTION
+    // =====================================
+    // baseUrl points at the portal. The Hollywood Movies card there (and the
+    // content domain behind it) is swapped regularly, so resolve it at run
+    // time and never hardcode the landing domain.
+
+    var siteCache = { root: '', at: 0 };
+    var SITE_TTL = 10 * 60 * 1000;
+
+    function siteRoot() {
+        var fresh = siteCache.root && Date.now() - siteCache.at < SITE_TTL;
+        return fresh ? siteCache.root : base();
+    }
+
+    function setSiteRoot(url) {
+        var root = String(url || '').replace(/\/+$/, '');
+        if (!/^https?:\/\/[^/]+/i.test(root)) return '';
+        siteCache.root = root;
+        siteCache.at = Date.now();
+        rememberHost(root);
+        return root;
+    }
+
+    // Follow the Hollywood Movies card: portal -> ?re=... hop ->
+    // <domain>.free landing -> ?re=vg&t=2 -> final content host.
+    async function resolveContentRoot() {
+        if (siteCache.root && Date.now() - siteCache.at < SITE_TTL) {
+            return siteCache.root;
+        }
+
+        var portal;
+        try {
+            portal = await get(base() + '/');
+        } catch (error) {
+            console.error('Portal load failed: ' + String(error));
+            return '';
+        }
+
+        // Prefer the card whose title mentions Hollywood.
+        var cardHref = '';
+        var cards = portal.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+
+        for (var index = 0; index < cards.length; index++) {
+            var label = text(cards[index]);
+            if (!/hollywood/i.test(label)) continue;
+
+            var tag = (cards[index].match(/^<a\b[^>]*>/i) || [])[0] || '';
+            cardHref = absolute(attr(tag, 'href'));
+            if (cardHref) break;
+        }
+
+        if (!cardHref) {
+            var raw = portal.match(/href=["']([^"']*\?re=[A-Za-z0-9_-]+)["']/i);
+            if (raw) cardHref = absolute(raw[1]);
+        }
+
+        if (!cardHref) {
+            console.error('Hollywood Movies section link not found');
+            return '';
+        }
+
+        var html = '';
+
+        try {
+            html = await get(cardHref);
+        } catch (error) {
+            console.error('Hollywood section request failed: ' + String(error));
+            return '';
+        }
+
+        // Hop 1: meta refresh (or a plain link) to the landing domain.
+        var landing = '';
+        var refresh = html.match(/http-equiv=["']refresh["'][^>]*content=["'][^"']*url=([^"';]+)/i);
+
+        if (refresh) {
+            landing = decode(refresh[1]).trim();
+        }
+
+        if (!landing) {
+            var direct = html.match(/href=["'](https?:\/\/[^"']+)["'][^>]*>\s*click here/i);
+            if (direct) landing = direct[1];
+        }
+
+        if (!landing) {
+            console.error('Landing domain not found in Hollywood section page');
+            return '';
+        }
+
+        if (landing.indexOf('//') === 0) landing = 'https:' + landing;
+
+        // Hop 2: the landing page carries the real entry link.
+        var entry = '';
+
+        try {
+            var landingHtml = await get(landing);
+            var hop = landingHtml.match(/href=["']([^"']*\?re=[A-Za-z0-9_=&-]+)["']/i);
+
+            if (hop) {
+                entry = hop[1].indexOf('//') === 0
+                    ? 'https:' + hop[1]
+                    : landing.replace(/\/+$/, '') + (hop[1].charAt(0) === '/' ? '' : '/') + hop[1];
+            }
+        } catch (error) {
+            console.error('Landing page request failed: ' + String(error));
+        }
+
+        if (!entry) {
+            setSiteRoot(landing);
+            return siteCache.root;
+        }
+
+        // The entry link redirects to the live content host, and the request
+        // bridge hides the redirect chain. Read the real origin from the
+        // returned page instead: canonical URL first, then og:url.
+        try {
+            var finalHtml = await get(entry);
+            var canonical = finalHtml.match(/<link\b[^>]*rel=["']canonical["'][^>]*href=["']([^"']+)["']/i) ||
+                finalHtml.match(/<meta\b[^>]*property=["']og:url["'][^>]*content=["']([^"']+)["']/i);
+
+            if (canonical && /^https?:\/\//i.test(canonical[1])) {
+                var origin = (decode(canonical[1]).match(/^https?:\/\/[^/]+/i) || [])[0];
+                if (origin) {
+                    setSiteRoot(origin);
+                    return siteCache.root;
+                }
+            }
+
+            setSiteRoot((entry.match(/^https?:\/\/[^/]+/i) || [])[0] || landing);
+            return siteCache.root;
+        } catch (error) {
+            console.error('Content host request failed: ' + String(error));
+            setSiteRoot((entry.match(/^https?:\/\/[^/]+/i) || [])[0] || landing);
+            return siteCache.root;
+        }
+    }
+
+    async function ensureSite() {
+        if (siteCache.root && Date.now() - siteCache.at < SITE_TTL) return siteCache.root;
+        var root = await resolveContentRoot();
+        return root || base();
     }
 
     function directImageUrl(url) {
@@ -202,7 +366,7 @@
     }
 
     function isSourcePage(url) {
-        return url.indexOf(base() + '/') === 0;
+        return isKnownHost(url);
     }
 
     async function get(url) {
@@ -408,8 +572,9 @@
     // =====================================
 
     async function searchItems(term, pageNumber) {
+        var root = await ensureSite();
         var url =
-            base() +
+            root +
             '/ts-search.php?q=' +
             encodeURIComponent(term) +
             '&page=' +
@@ -431,6 +596,11 @@
                         : {};
 
                 var href = absolute(document.permalink || '');
+            var searchRoot = siteRoot();
+
+            if (href.indexOf(base()) === 0 && searchRoot !== base()) {
+                href = href.replace(/^https?:\/\/[^/]+/i, searchRoot);
+            }
                 var title = cleanTitle(document.post_title || '');
 
                 var poster = absolute(
@@ -476,11 +646,13 @@
         ];
 
         try {
+            var root = await ensureSite();
+
             var results = await Promise.all(
                 sections.map(async function (section) {
                     try {
                         var items = listings(
-                            await get(base() + section.path)
+                            await get(root + section.path)
                         );
 
                         return { items: items, error: null };
@@ -627,7 +799,7 @@
                     // When the site offers a season file without individual episode
                     // headings, keep the season file as one item, not fake episodes.
                     var hasHost = extractLinks(page.html, page.group.url).some(function (link) {
-                        return /^https:\/\/(?:www\.)?vcloud\.beer\//i.test(link) || isFastDl(link) || isFilepress(link) || isVDrive(link);
+                        return isVCloud(link) || isFastDl(link) || isFilepress(link) || isVDrive(link);
                     });
                     var pageTitle = text((page.html.match(/<title\b[^>]*>[\s\S]*?<\/title\s*>/i) || [])[0] || '');
                     if (hasHost && /\b(?:season\s*\d+|s0*\d+)\b/i.test(pageTitle)) seasonFiles.push(page.group);
@@ -637,7 +809,7 @@
             episodeHeads.forEach(function (ep, i) {
                 var end = i + 1 < episodeHeads.length ? episodeHeads[i + 1].start : page.html.length;
                 var links = extractLinks(page.html.slice(ep.end, end), page.group.url).filter(function (url) {
-                    return /^https:\/\/(?:www\.)?vcloud\.beer\//i.test(url) || isFastDl(url) || isFilepress(url) || isVDrive(url);
+                    return isVCloud(url) || isFastDl(url) || isFilepress(url) || isVDrive(url);
                 });
                 add(page.group, ep.first, ep.last, links);
             });
@@ -669,14 +841,26 @@
     // =====================================
 
     async function load(url, callback) {
-        url = normalizeVegaUrl(url);
-
         try {
+            await ensureSite();
+            url = normalizeVegaUrl(url);
+
             if (!isSourcePage(url)) {
                 throw new Error('Not a page on the configured site');
             }
 
             var html = await get(url);
+
+            // The portal host answers with a redirect stub instead of the
+            // post. Re-point at the resolved content host and fetch again.
+            var moved = siteRoot();
+            var isStub = /http-equiv=["']refresh["']/i.test(html) ||
+                !/<h1\b/i.test(html);
+
+            if (isStub && moved && url.indexOf(moved) !== 0) {
+                url = url.replace(/^https?:\/\/[^/]+/i, moved);
+                html = await get(url);
+            }
 
             var heading =
                 (html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/i) || [])[0];
@@ -744,7 +928,11 @@
         return (
             /^https?:\/\/[^\s]+\.(?:mp4|m3u8|mkv)(?:[?#].*)?$/i.test(url) ||
             /^https:\/\/pub-[a-f0-9]{32}\.r2\.dev\//i.test(url) ||
-            /^https:\/\/(?:[A-Za-z0-9-]+\.)+(?:googleusercontent|googlevideo)\.com\//i.test(url)
+            /^https:\/\/(?:[A-Za-z0-9-]+\.)+(?:googleusercontent|googlevideo)\.com\//i.test(url) ||
+            /^https:\/\/pixeldrain\.dev\/api\/file\/[A-Za-z0-9]+/i.test(url) ||
+            /^https:\/\/download\.[^/]+\//i.test(url) ||
+            /^https:\/\/\d+\.\d+\.\d+\.\d+\//i.test(url) ||
+            /[?&](?:token|key|sig)=/i.test(url) && /\.(?:mkv|mp4|m3u8)/i.test(url)
         );
     }
 
@@ -783,20 +971,26 @@
             .filter(Boolean);
     }
 
+    // Hosts rotate between .beer / .my / .cv and similar TLDs, so match the
+    // domain family rather than one exact suffix.
+    function isVCloud(url) {
+        return /^https:\/\/(?:www\.)?vcloud\.[a-z.]+\//i.test(url || '');
+    }
+
     function isFastDl(url) {
-        return /^https:\/\/(?:www\.)?fastdl\.beer\/(?:embed\?download=[A-Za-z0-9_-]+|dl\.php\?link=https(?:%3A|:))/i.test(url || '');
+        return /^https:\/\/(?:www\.)?fastdl\.[a-z.]+\/(?:embed\?download=[A-Za-z0-9_-]+|dl\.php\?link=https(?:%3A|:))/i.test(url || '');
     }
 
     function fastDlRedirect(html) {
         var match = String(html || '').match(
-            /\bvar\s+reurl\s*=\s*["'](https:\/\/fastdl\.beer\/dl\.php\?link=[^"']+)["']/i
+            /\bvar\s+reurl\s*=\s*["'](https:\/\/fastdl\.[a-z.]+\/dl\.php\?link=[^"']+)["']/i
         );
 
         return match ? decode(match[1]).trim() : '';
     }
 
     function isFilepress(url) {
-        return /^https:\/\/(?:filebee\.(?:xyz|live)|(?:new\d+\.)?filepress\.[a-z0-9.-]+)\/file\/[a-f0-9]{24}\/?/i.test(url || '');
+        return /^https:\/\/(?:filebee\.[a-z.]+|(?:new\d+\.)?filepress\.[a-z0-9.-]+)\/file\/[a-f0-9]{24}\/?/i.test(url || '');
     }
 
     async function postJson(url, body, referer, extraHeaders) {
@@ -838,6 +1032,15 @@
         );
 
         if (!codeMatch || !endpointMatch) {
+            // Fall back to a direct link on the share page, if it exposes one.
+            var direct = html.match(/href=["'](https:\/\/[^"']+?)["']/i);
+
+            if (direct) {
+                var candidate = decode(direct[1]);
+
+                if (mediaUrl(candidate)) return candidate;
+            }
+
             throw new Error('Instant download page format changed');
         }
 
@@ -923,7 +1126,7 @@
     function nextHost(url) {
         // Playback priority: only V-Cloud and V-Drive. NexDrive is allowed
         // solely as an intermediate page used to discover those two hosts.
-        if (/^https:\/\/(?:www\.)?vcloud\.beer\//i.test(url)) return true;
+        if (isVCloud(url)) return true;
         if (isVDrive(url)) return true;
         // FastDL's dl.php page is a redirect hop for the last-resort G-Direct
         // path; it is never selected as an initial candidate.
@@ -972,6 +1175,13 @@
             /atob\s*\(\s*atob\s*\(\s*["']([A-Za-z0-9+/=]+)["']\s*\)\s*\)/i
         );
 
+        // Newer pages decode a single layer instead of two.
+        if (!match) {
+            match = html.match(
+                /atob\s*\(\s*["']([A-Za-z0-9+/=]{24,})["']\s*\)/i
+            );
+        }
+
         if (!match) return '';
 
         try {
@@ -1003,7 +1213,7 @@
 
     // Vega Drive share pages require a session and prepare a short-lived URL.
     function isVDrive(url) {
-        return /^https:\/\/one\.vegadrive\.(?:me|app)\/s\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
+        return /^https:\/\/one\.vegadrive\.[a-z.]+\/s\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
     }
 
     async function resolveVDrive(shareUrl) {
@@ -1090,9 +1300,10 @@
     // =====================================
 
     async function loadStreams(url, callback) {
-        url = normalizeVegaUrl(url);
-
         try {
+            await ensureSite();
+            url = normalizeVegaUrl(url);
+
             var marker = '#skyepisode=';
             var markerIndex = url.indexOf(marker);
             var episodeLinks = null;
@@ -1195,7 +1406,7 @@
                     return pageUrl(attr(tag, 'href'), page);
                 });
 
-                if (/^https:\/\/(?:www\.)?vcloud\.beer\//i.test(page)) {
+                if (isVCloud(page)) {
                     var tokenUrl = tokenPage(html, page);
 
                     if (tokenUrl) {
