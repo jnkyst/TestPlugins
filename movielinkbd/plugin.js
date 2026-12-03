@@ -156,6 +156,9 @@ lastManifestBase = manifest.baseUrl;
 // re-anchors them). Re-runs after a runtime edit of manifest.baseUrl.
 var bootstrapDone = false;
 var bootstrappedFrom = '';
+// Landing body captured at bootstrap; doubles as the Latest Release
+// source when the content host is behind a challenge wall.
+var landingHtml = '';
 
 async function ensureBase() {
 var configured = String((manifest && manifest.baseUrl) || '');
@@ -182,11 +185,19 @@ return; // already a content subdomain (or non-movielinkbd value)
 primaryOrigin = 'https://' + host + '/';
 
 try {
-await get(configured.replace(/\/+$/, '') + '/');
-// Pace: right after the bootstrap fetch the runtime tends to answer
-// the very next request with a transient 500.
-await delay(400);
-} catch (error) {
+		var bootBody = await get(configured.replace(/\/+$/, '') + '/');
+
+		// The landing body carries real poster links (featured rail);
+		// keep it as a getHome fallback for when the content host
+		// is behind a challenge wall.
+		if (bootBody) {
+			landingHtml = bootBody;
+		}
+
+		// Pace: right after the bootstrap fetch the runtime tends to answer
+		// the very next request with a transient 500.
+		await delay(400);
+	} catch (error) {
 // Primary unreachable: keep it as baseUrl; the per-fetch rescue
 // paths recover as soon as any page becomes reachable.
 }
@@ -443,47 +454,123 @@ resolve();
 // runtime reports cross-host 302s as plain 500s, so there is nothing
 // inside the response to re-anchor from).
 var primaryOrigin = '';
+// Set by get() when the host answered with a challenge/403: the host
+// is live (just blocking). rediscover() then skips the .info/.at
+// mirrors (they 302 straight back to the same wall) but still follows
+// the landing page's published pointers (the current host, e.g.
+// fbhnxc.movielinkbd.de). Reset at the start of every get() call.
+var challengeWall = false;
+// Last SUCCESSFUL page URL; drives Referer/Sec-Fetch-Site continuity
+// so sequential loads look like one browsing session instead of ten
+// unrelated "first-ever" navigations.
+var lastPageUrl = '';
 
 async function rediscover(failingOrigin) {
-var candidates = [];
-if (primaryOrigin) candidates.push(primaryOrigin);
-candidates.push('https://movielinkbd.com/');
-candidates.push('https://movielinkbd.info/');
-candidates.push('https://movielinkbd.at/');
+	var failing = String(failingOrigin || '').toLowerCase();
+	var candidates = [];
+	var seen = {};
 
-var seen = {};
-var failing = String(failingOrigin || '').toLowerCase();
+	function addCandidate(hostOrOrigin) {
+		var host = String(hostOrOrigin || '')
+			.replace(/^https?:\/\//i, '')
+			.replace(/\/.*$/, '')
+			.toLowerCase()
+			.replace(/^www\./, '');
 
-for (var i = 0; i < candidates.length; i++) {
-var origin = candidates[i].replace(/\/+$/, '');
-var host =
-((origin.match(/^https?:\/\/([^\/]+)/i) || [])[1] || '').toLowerCase();
+		if (!host || host === failing || seen[host]) return;
+		// MovieLinkBD domains only; the guide's "web app" page is
+		// never a content host.
+		if (!/(^|\.)movielinkbd\.[a-z.]+$/.test(host)) return;
+		if (host === 'movielinkbd.app') return;
 
-if (!host || host === failing || seen[host]) continue;
-seen[host] = true;
+		seen[host] = true;
+		candidates.push('https://' + host);
+	}
 
-try {
-// Depth-bounded: a failing candidate must not rediscover again.
-await get(origin + '/', 1);
-} catch (error) {
-continue;
-}
+	// 1) The landing/primary page publishes the site's CURRENT working
+	//    host (e.g. fbhnxc.movielinkbd.de). Fetch it once: accept its
+	//    own resolution, or harvest the content hosts it points at,
+	//    in document order (the official CTA comes first). When the
+	//    primary origin IS the failing host, use the stable .com
+	//    landing as the guide instead.
+	var primaryHost = ((String(primaryOrigin || '').match(/^https?:\/\/([^\/]+)/i) || [])[1] || '')
+		.toLowerCase()
+		.replace(/^www\./, '');
 
-var resolvedHost =
-((base().match(/^https?:\/\/([^\/]+)/i) || [])[1] || '').toLowerCase();
+	var guideOrigin = '';
+	if (primaryOrigin && primaryHost && primaryHost !== failing) {
+		guideOrigin = primaryOrigin;
+	} else if ('movielinkbd.com' !== failing) {
+		guideOrigin = 'https://movielinkbd.com';
+	}
 
-if (resolvedHost && resolvedHost !== failing) {
-return true;
-}
-}
+	if (guideOrigin) {
+		try {
+			var guideBody = await get(guideOrigin.replace(/\/+$/, '') + '/', 1);
 
-return false;
+			var guideResolved = ((base().match(/^https?:\/\/([^\/]+)/i) || [])[1] || '')
+				.toLowerCase()
+				.replace(/^www\./, '');
+			if (guideResolved && guideResolved !== failing) {
+				return true;
+			}
+
+			// Already evaluated above; do not fetch it twice below.
+			var guideHost = ((guideOrigin.match(/^https?:\/\/([^\/]+)/i) || [])[1] || '')
+				.toLowerCase()
+				.replace(/^www\./, '');
+			if (guideHost) seen[guideHost] = true;
+
+			var pointerRe =
+				/https:\/\/([a-z0-9.-]+\.movielinkbd\.[a-z]+|movielinkbd\.[a-z]+)(?=[\/"'\s<]|$)/gi;
+			var pm;
+			while ((pm = pointerRe.exec(String(guideBody || ''))) !== null) {
+				addCandidate(pm[1]);
+			}
+		} catch (error) {
+			// Landing unreachable; the static candidates below still run.
+		}
+	}
+
+	// 2) Static fallbacks from the host-rotation history. The .info/.at
+	//    mirrors 302 straight back to a challenging apex, so under a
+	//    challenge wall they are pure dead weight.
+	addCandidate(primaryHost);
+	addCandidate('movielinkbd.com');
+	if (!challengeWall) {
+		addCandidate('movielinkbd.info');
+		addCandidate('movielinkbd.at');
+	}
+
+	for (var i = 0; i < candidates.length; i++) {
+		try {
+			// Depth-bounded: a failing candidate must not rediscover again.
+			await get(candidates[i] + '/', 1);
+		} catch (error) {
+			continue;
+		}
+
+		var resolvedHost = ((base().match(/^https?:\/\/([^\/]+)/i) || [])[1] || '')
+			.toLowerCase()
+			.replace(/^www\./, '');
+
+		if (resolvedHost && resolvedHost !== failing) {
+			return true;
+		}
+	}
+
+	return false;
 }
 
 async function get(url, _depth) {
 _depth = _depth || 0;
 var lastError = null;
 var waits = [0, 1500, 3000, 5000];
+// Fresh top-level call starts a clean wall state; nested calls
+// (rediscover's candidate fetches) keep the outer context's flag.
+if (!_depth) {
+	challengeWall = false;
+}
 
 for (var attempt = 0; attempt < 4; attempt++) {
 if (attempt > 0) {
@@ -496,10 +583,41 @@ console.error(
 var response = null;
 
 try {
-response = await http_get(url, {
-'User-Agent': 'Mozilla/5.0',
-'Accept': 'text/html,application/xhtml+xml'
-});
+// Browser-like navigation context: 'none' only for the very
+		// first page load, then same-origin/cross-site with the
+		// previous page as Referer — matching a real browsing session.
+		var navSite = 'none';
+		var referer = lastPageUrl;
+		if (referer) {
+			var refererHost = ((String(referer).match(/^https?:\/\/([^\/]+)/i) || [])[1] || '').toLowerCase();
+			var urlHost = ((String(url).match(/^https?:\/\/([^\/]+)/i) || [])[1] || '').toLowerCase();
+			navSite = refererHost && refererHost === urlHost ? 'same-origin' : 'cross-site';
+		}
+
+		var requestHeaders = {
+			'User-Agent':
+				'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+				'(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+			'Accept': 'text/html,application/xhtml+xml',
+			'Accept-Language': 'en-US,en;q=0.9',
+			// Client hints matching the UA: a Chrome UA without these
+			// is an instant "not a real Chrome" signal to CDNs.
+			'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+			'sec-ch-ua-mobile': '?0',
+			'sec-ch-ua-platform': '"Windows"',
+			// Navigation headers a real Chrome tab sends; their absence
+			// next to a Chrome UA is a bot fingerprint.
+			'Upgrade-Insecure-Requests': '1',
+			'Sec-Fetch-Dest': 'document',
+			'Sec-Fetch-Mode': 'navigate',
+			'Sec-Fetch-Site': navSite,
+			'Sec-Fetch-User': '?1'
+		};
+		if (referer) {
+			requestHeaders.Referer = referer;
+		}
+
+		response = await http_get(url, requestHeaders);
 } catch (error) {
 lastError = new Error('HTTP request failed: ' + String(error));
 continue;
@@ -521,6 +639,13 @@ var status = Number(response.status) || 0;
 			/cdn-cgi\/challenge-platform/i.test(body)
 		) {
 			lastError = new Error('HTTP request failed: Cloudflare challenge');
+			challengeWall = true;
+			// One retry only: burning all four backoffs on an
+			// interstitial would stall callers (e.g. getHome) ~10s
+			// per URL before the rediscover path below even runs.
+			if (attempt >= 1) {
+				break;
+			}
 			continue;
 		}
 
@@ -532,6 +657,11 @@ var status = Number(response.status) || 0;
 				(response && (response.url || response.finalUrl)) || '',
 				body
 			);
+
+			// Remember the landed page for Referer continuity on the
+			// next request.
+			lastPageUrl =
+				(response && (response.url || response.finalUrl)) || url;
 
 			return body;
 		}
@@ -548,8 +678,20 @@ var status = Number(response.status) || 0;
 		var retryable403 =
 			status === 403 && /(^|\.)movielinkbd\.[a-z.]+$/.test(statusHost);
 
+		if (retryable403) {
+			// The host answered: it is live, just blocking us.
+			challengeWall = true;
+		}
+
 		if (status < 500 && status !== 429 && !retryable403) {
 			throw lastError;
+		}
+
+		if (retryable403 && attempt >= 1) {
+			// One retry for a site-host 403, then fall through to
+			// rediscover (which follows the landing page's published
+			// pointers while skipping the dead mirrors).
+			break;
 		}
 }
 
@@ -561,7 +703,7 @@ var failHost = ((String(url).match(/^https?:\/\/([^\/]+)/i) || [])[1] || '')
 .replace(/^www\./, '');
 var isSiteHost = /(^|\.)movielinkbd\.[a-z.]+$/.test(failHost);
 
-if (!_depth && isSiteHost) {
+		if (!_depth && isSiteHost) {
 try {
 if (await rediscover(failHost)) {
 var recovered = normalizeSiteUrl(url);
@@ -580,9 +722,26 @@ throw lastError;
 }
 
 function cleanTitle(value) {
-return text(value)
-.replace(/^download\s+/i, '')
-.trim();
+	var title = text(value)
+		.replace(/^download\s+/i, '')
+		.trim();
+
+	// The site appends brand chrome to image alts, e.g.
+	//   "Rusty Blade (2022) Hindi ORG (2022) — MovieLinkBD"
+	// Strip the brand suffix first, then a trailing year that only
+	// duplicates an earlier one (their alt generator extracts years
+	// wrongly, e.g. "(1942)" from "From 1942").
+	title = title
+		.replace(/\s*[|·—–-]\s*MovieLinkBD(?:\s*TV)?\s*$/i, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+
+	var dup = title.match(/^(.*\S)\s*\((19\d{2}|20\d{2})\)$/);
+	if (dup && new RegExp('\\b' + dup[2] + '\\b').test(dup[1])) {
+		title = dup[1].trim();
+	}
+
+	return title;
 }
 
 function kind(title, url) {
@@ -598,8 +757,13 @@ return /\b(series|seasons?|episodes?|s\d{1,2}e\d{1,3}|s\d{1,2}|ep(?:isode)?s?\s*
 }
 
 function yearOf(title) {
-var match = title.match(/\b(19\d{2}|20\d{2})\b/);
-return match ? Number(match[1]) : undefined;
+	// Prefer a parenthesized year (the site's canonical position):
+	// bare numbers can be part of the name ("From 1942").
+	var paren = String(title || '').match(/\((19\d{2}|20\d{2})\)/);
+	if (paren) return Number(paren[1]);
+
+	var match = String(title || '').match(/\b(19\d{2}|20\d{2})\b/);
+	return match ? Number(match[1]) : undefined;
 }
 
 function fail(callback, error) {
@@ -657,59 +821,81 @@ return '';
 }
 
 function listings(html) {
-var items = [];
-var seen = {};
-var scope = listingScope(html);
+	var scope = listingScope(html);
 
-if (!scope) {
-throw new Error('Post list not found; the site layout may have changed');
+	if (!scope) {
+		throw new Error('Post list not found; the site layout may have changed');
+	}
+
+	return itemsFromAnchors(scope, false);
 }
 
-var anchors =
-scope.match(/<a(?=[\s>\/])[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+// Per-anchor item builder shared by listings() and the getHome
+// landing fallback. strictPostPath additionally requires a
+// content-path URL (movie/series/drama/...) so whole-page scans
+// (the fallback) skip logos, banners and other chrome links.
+function itemsFromAnchors(scope, strictPostPath) {
+	var items = [];
+	var seen = {};
 
-anchors.forEach(function (anchor) {
-var opening =
-(anchor.match(/^<a\b[^>]*>/i) || [])[0] || '';
+	var anchors =
+	scope.match(/<a(?=[\s>\/])[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
 
-var href = absolute(attr(opening, 'href'));
+	anchors.forEach(function (anchor) {
+		var opening =
+		(anchor.match(/^<a\b[^>]*>/i) || [])[0] || '';
 
-if (!isPostPage(href) || seen[href]) {
-return;
-}
+		var href = absolute(attr(opening, 'href'));
 
-var image =
-(anchor.match(/<img\b[^>]*>/i) || [])[0] || '';
+		if (!isPostPage(href) || seen[href]) {
+			return;
+		}
 
-if (!image) return;
+		// Links to the bare homepage are chrome, never a title.
+		var path = href.slice(base().length + 1);
+		if (!path) {
+			return;
+		}
 
-var title = cleanTitle(
-attr(image, 'alt') || text(anchor)
-);
+		if (
+			strictPostPath &&
+			!/(^|\/)(movie|series|drama|anime|show|web-series)\//i.test(path)
+		) {
+			return;
+		}
 
-var poster = absolute(
-attr(image, 'data-src') ||
-attr(image, 'data-lazy-src') ||
-attr(image, 'src')
-);
+		var image =
+		(anchor.match(/<img\b[^>]*>/i) || [])[0] || '';
 
-// Lazy-load placeholders are data: SVG stubs, not posters.
-if (!title || !poster || /^data:/i.test(poster)) return;
+		if (!image) return;
 
-seen[href] = true;
+		var title = cleanTitle(
+		attr(image, 'alt') || text(anchor)
+		);
 
-items.push(
-new MultimediaItem({
-title: title,
-url: href,
-posterUrl: poster,
-type: kind(title, href),
-year: yearOf(title)
-})
-);
-});
+		var poster = absolute(
+		attr(image, 'data-src') ||
+		attr(image, 'data-lazy-src') ||
+		attr(image, 'src')
+		);
 
-return items;
+		// Lazy-load placeholders are data: SVG stubs, not posters.
+		if (!title || !poster || /^data:/i.test(poster)) return;
+
+		seen[href] = true;
+
+		items.push(
+			new MultimediaItem({
+				title: title,
+				url: href,
+				posterUrl: poster,
+				type: kind(title, href),
+				year: yearOf(title)
+			})
+		);
+	});
+
+	return items;
 }
 
 function meta(html, key) {
@@ -789,53 +975,113 @@ try {
 await ensureBase();
 
 // Fetch sections strictly one at a time: parallel requests make
-// the runtime's HTTP layer answer 500 for all but the first one.
-var results = [];
+	// the runtime's HTTP layer answer 500 for all but the first one.
+	var results = [];
+	var challengeStreak = 0;
+	var wallFallbackUsed = false;
 
-for (var i = 0; i < sections.length; i++) {
-var section = sections[i];
+	for (var i = 0; i < sections.length; i++) {
+		var section = sections[i];
 
-try {
-var fetchBase = base();
-var html = await get(fetchBase + section.path);
-var items;
+		// A confirmed challenge wall (two challenge-killed sections in
+		// a row, or one already served by the fallback) will not clear
+		// mid-run: stop feeding the rate limiter with re-probes of
+		// hosts that just blocked us.
+		if (challengeStreak >= 2 || wallFallbackUsed) {
+			results.push({
+				items: [],
+				error: new Error('HTTP request failed: Cloudflare challenge')
+			});
+			continue;
+		}
 
-try {
-items = listings(html);
-} catch (parseError) {
-// A primary/landing baseUrl (e.g. movielinkbd.com) serves the landing page
-// for every path; noteOrigin() resolves the real content host, so
-// re-fetch the section there once before giving up.
-if (base() !== fetchBase) {
-items = listings(await get(base() + section.path));
-} else {
-throw parseError;
-}
-}
+		try {
+			var fetchBase = base();
+			var html = await get(fetchBase + section.path);
+			var items;
 
-results.push({ items: items, error: null });
-} catch (error) {
-console.error(
-'Home section ' +
-section.name +
-': ' +
-String(error)
-);
+			try {
+				items = listings(html);
+			} catch (parseError) {
+				// A primary/landing baseUrl (e.g. movielinkbd.com) serves the landing page
+				// for every path; noteOrigin() resolves the real content host, so
+				// re-fetch the section there once before giving up.
+				if (base() !== fetchBase) {
+					items = listings(await get(base() + section.path));
+				} else {
+					throw parseError;
+				}
+			}
 
-results.push({ items: [], error: error });
-}
+			challengeStreak = 0;
+			results.push({ items: items, error: null });
+		} catch (error) {
+				// The primary/landing body from bootstrap carries real poster
+				// links to content pages (the featured rail). When the
+				// content host is challenging us, serve the Latest
+				// Release row from it instead of failing the whole
+				// home screen.
+				var fallbackItems = null;
+				var isChallengeErr = /Cloudflare challenge/i.test(
+					String(error && error.message ? error.message : error)
+				);
 
-// Pace same-host page loads so no section is rate-limited.
-if (i < sections.length - 1) {
-await delay(600);
-}
+				if (section.path === '/' && landingHtml) {
+					try {
+						fallbackItems = itemsFromAnchors(landingHtml, true);
+					} catch (fallbackError) {
+						fallbackItems = null;
+					}
+				}
+
+				if (fallbackItems && fallbackItems.length) {
+					if (isChallengeErr) {
+						wallFallbackUsed = true;
+					}
+					challengeStreak = 0;
+					results.push({ items: fallbackItems, error: null });
+				} else {
+					console.error(
+						'Home section ' +
+						section.name +
+						': ' +
+						String(error)
+					);
+
+					if (isChallengeErr) {
+						challengeStreak++;
+					} else {
+						challengeStreak = 0;
+					}
+					results.push({ items: [], error: error });
+				}
+			}
+
+			// Pace same-host page loads so no section is rate-limited.
+			if (i < sections.length - 1) {
+				await delay(900);
+			}
 }
 
 var hasItems = results.some(function (result) {
 			return result.items.length > 0;
 		});
 
-		if (!hasItems) {
+		// A confirmed challenge wall (every section blocked) will not
+		// clear within seconds; a second pass would only double the
+		// request storm that triggered the wall in the first place.
+		var allChallenged =
+			results.length === sections.length &&
+			results.every(function (result) {
+				return (
+					result.error &&
+					/Cloudflare challenge/i.test(
+						String(result.error.message || result.error)
+					)
+				);
+			});
+
+		if (!hasItems && !allChallenged) {
 			// Every section failed at once (stale origin or a burst of
 			// challenge/rate-limit responses): re-resolve the content
 			// host and give the landing page one full second pass.
@@ -882,7 +1128,7 @@ var hasItems = results.some(function (result) {
 				}
 
 				if (j < sections.length - 1) {
-					await delay(600);
+					await delay(900);
 				}
 			}
 
