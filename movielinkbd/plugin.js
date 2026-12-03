@@ -511,27 +511,46 @@ continue;
 }
 
 var status = Number(response.status) || 0;
+		var body = String(response.body || '');
 
-// Status-less responses are treated as success (as before).
-if (!(status && (status < 200 || status >= 400))) {
-var body = String(response.body || '');
+		// A Cloudflare interstitial ("Just a moment...") can arrive with
+		// a 2xx status; treat it as a failed attempt so it is retried
+		// instead of being parsed as real content.
+		if (
+			/<title[^>]*>\s*Just a moment/i.test(body) ||
+			/cdn-cgi\/challenge-platform/i.test(body)
+		) {
+			lastError = new Error('HTTP request failed: Cloudflare challenge');
+			continue;
+		}
 
-// Re-anchor the origin if the site moved (stale subdomain ->
-// 302 -> live host, or the runtime's final URL).
-noteOrigin(
-(response && (response.url || response.finalUrl)) || '',
-body
-);
+		// Status-less responses are treated as success (as before).
+		if (!(status && (status < 200 || status >= 400))) {
+			// Re-anchor the origin if the site moved (stale subdomain ->
+			// 302 -> live host, or the runtime's final URL).
+			noteOrigin(
+				(response && (response.url || response.finalUrl)) || '',
+				body
+			);
 
-return body;
-}
+			return body;
+		}
 
-lastError = new Error('HTTP request failed: ' + response.status);
+		lastError = new Error('HTTP request failed: ' + response.status);
 
-// 4xx (except 429) is permanent; 429 and 5xx are worth one retry.
-if (status < 500 && status !== 429) {
-throw lastError;
-}
+		// 4xx (except 429) is permanent; 429 and 5xx are worth one retry.
+		// A site-host 403 is usually a transient CF challenge/rate limit,
+		// so retry it as well; foreign-host 403s (dead worker links)
+		// still fail fast.
+		var statusHost = ((String(url).match(/^https?:\/\/([^\/]+)/i) || [])[1] || '')
+			.toLowerCase()
+			.replace(/^www\./, '');
+		var retryable403 =
+			status === 403 && /(^|\.)movielinkbd\.[a-z.]+$/.test(statusHost);
+
+		if (status < 500 && status !== 429 && !retryable403) {
+			throw lastError;
+		}
 }
 
 // Every attempt failed with no body to re-anchor from. If this was a
@@ -813,18 +832,74 @@ await delay(600);
 }
 
 var hasItems = results.some(function (result) {
-return result.items.length > 0;
-});
+			return result.items.length > 0;
+		});
 
-if (!hasItems) {
-var firstError = results.find(function (result) {
-return result.error;
-});
+		if (!hasItems) {
+			// Every section failed at once (stale origin or a burst of
+			// challenge/rate-limit responses): re-resolve the content
+			// host and give the landing page one full second pass.
+			bootstrapDone = false;
 
-throw firstError && firstError.error
-? firstError.error
-: new Error('No home items found');
-}
+			try {
+				await ensureBase();
+			} catch (bootstrapError) {
+				// keep the current base; the rescue paths recover later
+			}
+
+			await delay(1500);
+
+			results = [];
+
+			for (var j = 0; j < sections.length; j++) {
+				var retrySection = sections[j];
+
+				try {
+					var retryBase = base();
+					var retryHtml = await get(retryBase + retrySection.path);
+					var retryItems;
+
+					try {
+						retryItems = listings(retryHtml);
+					} catch (retryParseError) {
+						if (base() !== retryBase) {
+							retryItems = listings(await get(base() + retrySection.path));
+						} else {
+							throw retryParseError;
+						}
+					}
+
+					results.push({ items: retryItems, error: null });
+				} catch (retryError) {
+					console.error(
+						'Home section ' +
+						retrySection.name +
+						': ' +
+						String(retryError)
+					);
+
+					results.push({ items: [], error: retryError });
+				}
+
+				if (j < sections.length - 1) {
+					await delay(600);
+				}
+			}
+
+			hasItems = results.some(function (result) {
+				return result.items.length > 0;
+			});
+		}
+
+		if (!hasItems) {
+			var firstError = results.find(function (result) {
+				return result.error;
+			});
+
+			throw firstError && firstError.error
+				? firstError.error
+				: new Error('No home items found');
+		}
 
 var data = {};
 
@@ -1330,9 +1405,11 @@ return (
 /^https:\/\/pub-[a-f0-9]{32}\.r2\.dev\//i.test(url) ||
 /^https:\/\/[A-Za-z0-9-]+\.r2\.cloudflarestorage\.com\//i.test(url) ||
 /^https:\/\/(?:[A-Za-z0-9-]+\.)+(?:googleusercontent|googlevideo)\.com\//i.test(url) ||
-// MovieLinkBD's FSL mirror serves the file straight from a
-// Cloudflare Worker (/d/<token>, video with Range support).
-/^https:\/\/(?:[A-Za-z0-9.-]+\.workers\.dev|fsl\.[A-Za-z0-9.-]+)\/d\/[A-Za-z0-9._~%-]+\/?(?:[?#].*)?$/i.test(url)
+// MovieLinkBD's FSL mirror serves the file straight from a CDN
+	// worker (/d/<token>, video with Range support). The worker host
+	// rotates over time (workers.dev -> fsl.* -> cdn.fnckcdn.com), so
+	// accept any host serving a /d/<token> deep link of real length.
+	/^https:\/\/[^\/\s]+\/d\/[A-Za-z0-9._~%-]{16,}\/?(?:[?#].*)?$/i.test(url)
 );
 }
 
@@ -1933,9 +2010,11 @@ var mediaSource = 'V-Cloud / Direct';
 
 if (isFastDl(page)) {
 mediaSource = 'G-Direct';
-} else if (/^https?:\/\/(?:[A-Za-z0-9.-]+\.workers\.dev\/d\/|fsl\.[A-Za-z0-9.-]+\/d\/)/i.test(link)) {
-mediaSource = 'FSL Server';
-}
+} else if (/^https?:\/\/[^\/\s]+\/d\/[A-Za-z0-9._~%-]{16,}/i.test(link)) {
+				// Any /d/<token> deep link comes from the FSL mirror
+				// chain (host rotates: workers.dev -> fsl.* -> cdn.fnckcdn.com).
+				mediaSource = 'FSL Server';
+			}
 
 // Show quality + file size together when the page declares one.
 var streamSize = pageFileSize(html);
