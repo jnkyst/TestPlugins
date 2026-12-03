@@ -109,6 +109,9 @@
         url = decode(url || '').trim();
 
         if (/^https?:\/\//i.test(url)) {
+            // The image proxy (img.<host>) must keep its own host, or its
+            // encoded `u` parameter can never be read.
+            if (/^https?:\/\/img\./i.test(url)) return url;
             return normalizeVegaUrl(url);
         }
 
@@ -266,17 +269,24 @@
         return root || base();
     }
 
-    function directImageUrl(url) {
-        url = absolute(url);
+    function directImageUrl(rawUrl) {
+        var source = String(rawUrl || '').trim();
+
+        // Use the untouched value: absolute() re-points VegaMovies hosts at
+        // the content domain, which would drop the img. proxy subdomain.
+        var url = /^https?:\/\//i.test(source) ? source : absolute(source);
 
         // VegaMovies' og:image is an image-proxy URL. SkyStream's image
         // loader may reject that proxied WebP response. The proxy's `u`
         // parameter contains the original image URL encoded with Base64.
+        // The proxy host rotates with the content domain (img.<host>), so
+        // match the family instead of one fixed name.
         var imageHost = hostOf(url);
-        if (
+        var isProxy = /^img\./i.test(imageHost) ||
             imageHost === 'img.' + baseHost() ||
-            /^img\.vegamovies\.[a-z0-9.-]+$/i.test(imageHost)
-        ) {
+            imageHost === baseHost();
+
+        if (isProxy) {
             var match = url.match(/[?&]u=([^&]+)/i);
 
             if (match) {
@@ -284,10 +294,19 @@
                     var encoded = decodeURIComponent(match[1])
                         .replace(/-/g, '+')
                         .replace(/_/g, '/');
+
+                    // Pad to a multiple of four before decoding.
+                    while (encoded.length % 4) encoded += '=';
+
                     var original = base64Decode(encoded);
 
-                    if (/^https:\/\/image\.tmdb\.org\/t\/p\/[a-z0-9]+\/[A-Za-z0-9]+\.(?:jpe?g|png|webp)$/i.test(original)) {
-                        return original;
+                    if (/^https:\/\/image\.tmdb\.org\/t\/p\/[^\s]+$/i.test(original)) {
+                        // Ask TMDB for a normal JPEG size; the proxy's
+                        // "original" variant is what the app tended to reject.
+                        return original.replace(
+                            /^(https:\/\/image\.tmdb\.org\/t\/p\/)[^/]+\//i,
+                            '$1w500/'
+                        );
                     }
                 } catch (error) {
                     console.error('Could not decode poster URL: ' + String(error));
@@ -300,7 +319,7 @@
 
     function tmdbSize(url, size) {
         return String(url || '').replace(
-            /^(https:\/\/image\.tmdb\.org\/t\/p\/)[a-z0-9]+(\/[A-Za-z0-9]+\.(?:jpe?g|png|webp))$/i,
+            /^(https:\/\/image\.tmdb\.org\/t\/p\/)[^/]+(\/[A-Za-z0-9]+\.(?:jpe?g|png|webp))$/i,
             '$1' + size + '$2'
         );
     }
@@ -879,9 +898,19 @@
             var imageTag =
                 (html.match(/<meta\b(?=[^>]*\bitemprop=["']image["'])[^>]*>/i) || [])[0];
 
-            var originalPoster = directImageUrl(
-                attr(imageTag, 'content') || meta(html, 'og:image')
-            );
+            var rawImage = attr(imageTag, 'content') || meta(html, 'og:image');
+
+            // og:image points at the site's proxy sprite, which keeps the real
+            // artwork in its `u` parameter. Decode that instead of loading a
+            // WebP proxy the image loader rejects.
+            var originalPoster = directImageUrl(rawImage);
+
+            if (originalPoster === absolute(rawImage)) {
+                var stripped = decode(rawImage).split('?')[0];
+
+                if (/\.webp$/i.test(stripped)) originalPoster = stripped;
+            }
+
             var poster = tmdbSize(originalPoster, 'w500');
             var banner = tmdbSize(originalPoster, 'w1280');
 
