@@ -757,15 +757,18 @@
             anchors.forEach(function (a) {
                 var tag = (a.match(/^<a\b[^>]*>/i) || [])[0] || '';
                 var link = pageUrl(attr(tag, 'href'), seriesUrl);
-                if (!/^https:\/\/(?:www\.)?nexdrive\.beer\//i.test(link)) return;
+                if (!/^https:\/\/(?:www\.)?nexdrive\.[a-z.]+\//i.test(link)) return;
                 var label = text(a);
+
+                // Every index page is still read so the episode list stays
+                // complete; the host restriction is applied in loadStreams.
                 if (!/v\s*-?\s*cloud|g\s*-?\s*direct|batch\s*\/\s*zip|download\s*now|episode\s*links/i.test(label)) return;
                 if (!groups.some(function (g) { return g.url === link; })) groups.push({ url: link, season: season, quality: q[1].toUpperCase(), start: range ? Number(range[1]) : 0, end: range ? Number(range[2]) : 0 });
             });
         });
         var pages = [];
-        for (var start = 0; start < Math.min(groups.length, 32); start += 3) {
-            var batch = await Promise.all(groups.slice(start, start + 3).map(async function (group) {
+        for (var start = 0; start < Math.min(groups.length, 24); start += 4) {
+            var batch = await Promise.all(groups.slice(start, start + 4).map(async function (group) {
                 try { return { group: group, html: await get(group.url) }; }
                 catch (e) { console.error('Episode list request failed: ' + String(e)); return null; }
             }));
@@ -1078,6 +1081,155 @@
         return result.downloadUrl;
     }
 
+    // =====================================
+    // V-CLOUD SERVERS
+    // =====================================
+    // V-Cloud is HubCloud-based: the share page leads to a generate page that
+    // lists the mirrors. Preference is 1) FSL, 2) FSLv2, 3) Pixel.
+
+    function extractServerLinks(html) {
+        var cloudPageSize = sizeFromHtml(html);
+        var results = [];
+        var seen = {};
+
+        function push(label, url, server) {
+            if (!url) return;
+            url = decode(url).trim();
+            if (!/^https?:\/\//i.test(url) || seen[url]) return;
+            seen[url] = true;
+            results.push({ label: label, url: url, server: server });
+        }
+
+        function attrUrl(id) {
+            var pattern = new RegExp(
+                '<a\\b[^>]*\\bid=["\']' + id + '["\'][^>]*>',
+                'i'
+            );
+
+            var tag = (String(html).match(pattern) || [])[0];
+            if (!tag) return '';
+
+            return attr(tag, 'href');
+        }
+
+        // 1. FSL Server — Cloudflare R2 signed file (id="fsl" or any R2 link).
+        push('FSL', attrUrl('fsl'), 'fsl');
+
+        var r2 = String(html).match(
+            /href=["'](https:\/\/[a-z0-9.-]+\.r2\.cloudflarestorage\.com\/[^"']+)["']/i
+        );
+        if (r2) push('FSL', r2[1], 'fsl');
+
+        // 2. FSLv2 Server — id="s3".
+        push('FSLv2', attrUrl('s3'), 'fslv2');
+
+        var fslv2 = String(html).match(
+            /href=["'](https:\/\/[^"']*(?:fslv2|fsl-v2)[^"']*)["']/i
+        );
+        if (fslv2) push('FSLv2', fslv2[1], 'fslv2');
+
+        // 3. Pixel Server — id="pixel", pixel.hubcloud, or the pxl assignment.
+        push('Pixel', attrUrl('pixel'), 'pixel');
+
+        var pixel = String(html).match(
+            /href=["'](https:\/\/pixel\.[^"']+\?id=[^"']+)["']/i
+        );
+        if (pixel) push('Pixel', pixel[1], 'pixel');
+
+        var pxlVar = String(html).match(
+            /\b(?:var|let|const)\s+pxl\s*=\s*["'](https?:\/\/[^"']+)["']/i
+        );
+        if (pxlVar) {
+            push('Pixel', pxlVar[1], 'pixel');
+        }
+
+        // Any remaining PixelServer host
+        var anyPixel = String(html).match(
+            /href=["'](https:\/\/[^"']*(?:pixel|pxl)[^"']*\/[^"']*)["']/i
+        );
+        if (anyPixel && /pixel|pxl/i.test(hostOf(anyPixel[1]))) {
+            push('Pixel', anyPixel[1], 'pixel');
+        }
+
+        return { servers: results, size: cloudPageSize };
+    }
+
+    function cloudPageHtml(html, page) {
+        // The generate page is reachable through a signed link or an id.
+        var tag = (String(html).match(/<a\b[^>]*\bid=["']download["'][^>]*>/i) || [])[0];
+
+        if (tag) {
+            var href = attr(tag, 'href');
+            if (/^https?:\/\//i.test(href)) return href;
+            if (href) return pageUrl(href, page);
+        }
+
+        var generate = String(html).match(
+            /https?:\/\/gamerxyt\.com\/hubcloud\.php\?[^"'\s<>]+/i
+        );
+        if (generate) return generate[0];
+
+        var relative = String(html).match(
+            /hubcloud\.php\?host=[^"'\s<>]+/i
+        );
+        if (relative) return pageUrl(relative[0], page);
+
+        return '';
+    }
+
+    async function resolveVCloud(pageUrlValue, quality, referer) {
+        var page = pageUrlValue;
+        var firstHtml = await safeGet(page, {
+            'User-Agent': 'Mozilla/5.0',
+            'Accept': 'text/html,application/xhtml+xml'
+        });
+
+        if (!firstHtml || (firstHtml.status && (firstHtml.status < 200 || firstHtml.status >= 300))) {
+            throw new Error('V-Cloud HTTP ' + (firstHtml && firstHtml.status));
+        }
+
+        var html = String(firstHtml.body || '');
+        var size = sizeFromHtml(html);
+        var streams = [];
+
+        var direct = extractServerLinks(html);
+        direct.servers.forEach(function (entry) {
+            streams.push(entry);
+        });
+        if (!size && direct.size) size = direct.size;
+
+        // Open the generate page when the share page has no mirrors yet.
+        if (!streams.length) {
+            var next = cloudPageHtml(html, page);
+
+            if (next) {
+                var second = await safeGet(next, {
+                    'User-Agent': 'Mozilla/5.0',
+                    'Referer': page,
+                    'Accept': 'text/html,application/xhtml+xml'
+                });
+
+                if (second && second.status >= 200 && second.status < 300) {
+                    var secondHtml = String(second.body || '');
+                    var nested = extractServerLinks(secondHtml);
+
+                    nested.servers.forEach(function (entry) {
+                        streams.push(entry);
+                    });
+
+                    if (!size && nested.size) size = nested.size;
+                    if (!size) size = sizeFromHtml(secondHtml);
+                }
+            }
+        }
+
+        return {
+            size: size || '',
+            servers: streams,
+            referer: referer || page
+        };
+    }
+
     async function resolveFilepress(url) {
         var idMatch = String(url).match(/\/file\/([a-f0-9]{24})/i);
         if (!idMatch) throw new Error('Invalid FilePress URL');
@@ -1124,14 +1276,12 @@
     }
 
     function nextHost(url) {
-        // Playback priority: only V-Cloud and V-Drive. NexDrive is allowed
-        // solely as an intermediate page used to discover those two hosts.
+        // Only V-Cloud and V-Drive are followed for playback. NexDrive is
+        // never emitted as a stream; it is only an index page used while
+        // discovering those two hosts.
         if (isVCloud(url)) return true;
         if (isVDrive(url)) return true;
-        // FastDL's dl.php page is a redirect hop for the last-resort G-Direct
-        // path; it is never selected as an initial candidate.
-        if (isFastDl(url)) return true;
-        return /^https:\/\/(?:www\.)?nexdrive\.beer\/genxfm\d+\/?(?:[?#].*)?$/i.test(url);
+        return /^https:\/\/(?:www\.)?nexdrive\.[a-z.]+\/genxfm\d+\/?(?:[?#].*)?$/i.test(url);
     }
 
     function withTimeout(promise, milliseconds, label) {
@@ -1199,6 +1349,63 @@
         }
     }
 
+    // =====================================
+    // SIZE / QUALITY LABELS
+    // =====================================
+    // StreamResult has no size field, so the size is part of the label the
+    // app shows on each source row, for V-Cloud and V-Drive alike.
+
+    function sizeFromText(value) {
+        var match = String(value || '').match(
+            /(\d+(?:\.\d+)?)\s*([KMGT]i?B)\b/i
+        );
+
+        if (!match) return '';
+
+        var unit = match[2].toUpperCase().charAt(0) + 'B';
+        return match[1] + ' ' + unit;
+    }
+
+    function sizeFromBytes(bytes) {
+        var value = Number(bytes);
+        if (!value || value < 1024) return '';
+
+        var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        var index = 0;
+
+        while (value >= 1024 && index < units.length - 1) {
+            value = value / 1024;
+            index += 1;
+        }
+
+        return (value >= 100 ? value.toFixed(0) : value.toFixed(2)) + ' ' + units[index];
+    }
+
+    // V-Cloud and HubCloud-style pages print the size in the page title or
+    // the file card: "... - Size 2.05 GB".
+    function sizeFromHtml(html) {
+        var patterns = [
+            /Size\s*[:–-]?\s*(\d+(?:\.\d+)?\s*[KMGT]i?B)/i,
+            /File Size[\s\S]{1,120}?>\s*(\d+(?:\.\d+)?\s*[KMGT]i?B)\s*</i,
+            /<title>([\s\S]{0,300}?<\/title)/i
+        ];
+
+        for (var index = 0; index < patterns.length; index++) {
+            var match = String(html || '').match(patterns[index]);
+
+            if (match) {
+                var size = sizeFromText(match[1]);
+                if (size) return size;
+            }
+        }
+
+        return '';
+    }
+
+    function labelWithSize(name, size) {
+        return size ? name + ' \u2022 ' + size : name;
+    }
+
     function qualityRank(stream) {
         var label = String(stream.source || '').toUpperCase();
 
@@ -1209,6 +1416,18 @@
         if (label.indexOf('480P') >= 0) return 480;
 
         return 0;
+    }
+
+    // Server preference inside one quality:
+    // 1. FSL  2. FSLv2  3. Pixel
+    function serverRank(stream) {
+        var label = String(stream.source || '').toUpperCase();
+
+        if (/\bFSL\b/.test(label) && label.indexOf('FSLV2') < 0) return 1;
+        if (label.indexOf('FSLV2') >= 0 || label.indexOf('FSL V2') >= 0) return 2;
+        if (label.indexOf('PIXEL') >= 0) return 3;
+
+        return 9;
     }
 
     // Vega Drive share pages require a session and prepare a short-lived URL.
@@ -1249,11 +1468,13 @@
         var intermediate = root + '/d/' + id + '/skydrop';
 
         // Both pages only establish the session and share the same cookie jar,
-        // so fetch them together instead of one after the other.
-        await Promise.all([
+        // so fetch them together instead of one after the other. The share
+        // page also prints the file size, which is used for the label.
+        var pages = await Promise.all([
             request(share).catch(function () { return ''; }),
             request(intermediate, share).catch(function () { return ''; })
         ]);
+        var shareHtml = pages[0] || '';
 
         // Vega Drive exposes the prepared link through download-link. It may
         // answer 202 {"ready":false,"retry_after_ms":N} while preparing.
@@ -1281,7 +1502,21 @@
                     throw new Error('Unexpected V-Drive download host');
                 }
 
-                return data.download_url;
+                // The share page already shows "📦 443.27 MB"; fall back to
+                // the metadata endpoint only when that text is absent.
+                var size = sizeFromText(shareHtml);
+
+                if (!size) {
+                    try {
+                        var meta = JSON.parse(
+                            await request(root + '/api/file/' + id, null, 'application/json')
+                        );
+                        size = sizeFromBytes(meta && meta.size) ||
+                            sizeFromText(meta && meta.name);
+                    } catch (ignored) { }
+                }
+
+                return { url: data.download_url, size: size };
             }
 
             if (attempt < 3) {
@@ -1436,12 +1671,12 @@
                         found.push(
                             new StreamResult({
                                 url: link,
-                                source: (isFastDl(page) ? 'G-Direct' : 'V-Cloud / Direct') + ' (' + quality + ')',
+                                source: labelWithSize('V-Cloud / Direct (' + quality + ')', sizeFromHtml(html)),
                                 quality: quality,
                                 headers: { Referer: page }
                             })
                         );
-                    } else if (/^https:\/\/(?:www\.)?vcloud\.beer\//i.test(page) &&
+                    } else if (isVCloud(page) &&
                         /^https:\/\/pixeldrain\.dev\/u\/[A-Za-z0-9]+\/?(?:[?#].*)?$/i.test(link)) {
                         var pixelId = link.match(/^https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)/i)[1];
                         if (pixelCandidates.indexOf(pixelId) < 0) pixelCandidates.push(pixelId);
@@ -1472,7 +1707,14 @@
                         var pixelVideo = 'https://pixeldrain.dev/api/file/' + id;
                         if (!seenStreams[pixelVideo]) {
                             seenStreams[pixelVideo] = true;
-                            found.push(new StreamResult({ url: pixelVideo, source: 'V-Cloud / PixelServer (' + quality + ')', quality: quality }));
+                            found.push(new StreamResult({
+                                url: pixelVideo,
+                                source: labelWithSize(
+                                    'V-Cloud / Pixel (' + quality + ')',
+                                    sizeFromBytes(info && (info.size || info.file_size))
+                                ),
+                                quality: quality
+                            }));
                         }
                     } catch (error) {
                         console.error('PixelServer metadata check failed: ' + String(error));
@@ -1493,26 +1735,26 @@
             // Resolve V-Drive shares in parallel; each prepares a short-lived
             // Google URL. Failures never discard streams from other hosts.
             var vdriveHandled = false;
-            var filepressCandidates = [];
-            var fastDlCandidates = [];
 
             async function addVDriveStreams(entries) {
                 if (!entries || !entries.length) return;
 
                 await Promise.all(entries.map(async function (entry) {
                     try {
-                        var video = await withTimeout(
+                        var resolved = await withTimeout(
                             resolveVDrive(entry.url),
                             9000,
                             'V-Drive request timed out'
                         );
 
-                        if (!seenStreams[video]) {
+                        var video = resolved && resolved.url ? resolved.url : resolved;
+
+                        if (video && !seenStreams[video]) {
                             seenStreams[video] = true;
                             var label = String(entry.quality || 'Auto');
                             found.push(new StreamResult({
                                 url: video,
-                                source: 'V-Drive (' + label + ')',
+                                source: labelWithSize('V-Drive (' + label + ')', resolved && resolved.size),
                                 quality: label
                             }));
                         }
@@ -1536,16 +1778,11 @@
 
                 episodeLinks.forEach(function (entry) {
                     if (!entry || !entry.url) return;
-                    if (isFilepress(entry.url)) {
-                        // Kept aside only; used if both priority clouds fail.
-                        filepressCandidates.push(entry);
-                        return;
-                    }
-                    if (isFastDl(entry.url)) {
-                        // G-Direct is a last resort only, never a first choice.
-                        fastDlCandidates.push(entry);
-                        return;
-                    }
+
+                    // Only two hosts are followed: V-Cloud and V-Drive.
+                    // FilePress, FileBee, G-Direct/FastDL and redirect hops
+                    // are ignored entirely.
+                    if (!isVCloud(entry.url) && !isVDrive(entry.url)) return;
                     if (!nextHost(entry.url) && !isVDrive(entry.url)) return;
                     if (seenCandidates[entry.url]) return;
 
@@ -1572,87 +1809,81 @@
                 // V-Cloud pages are still being fetched.
                 var vdriveEarly = addVDriveStreams(vdriveCandidates.slice(0, 4));
 
-                // Start the highest-quality FilePress link now, in parallel with
-                // the priority hosts, but merge it only if that quality is still
-                // missing. This removes the serial wait for 1080P.
-                var fillEntries = [];
-                filepressCandidates.slice().sort(function (a, b) {
-                    return qualityRank({ source: String(b.quality || '') }) -
-                        qualityRank({ source: String(a.quality || '') });
-                }).forEach(function (entry) {
-                    var label = String(entry.quality || 'Auto');
-
-                    if (fillEntries.length < 2 &&
-                        !fillEntries.some(function (item) { return item.quality === label; })) {
-                        fillEntries.push(entry);
-                    }
-                });
-
-                // FilePress rejects simultaneous requests, so start each one
-                // shortly after the previous instead of blocking on it.
-                var earlyFill = fillEntries.length
-                    ? Promise.all(fillEntries.map(function (entry, index) {
-                        return new Promise(function (resolve) {
-                            setTimeout(resolve, index * 900);
-                        }).then(function () {
-                            return withTimeout(
-                                resolveFilepress(entry.url),
-                                9000,
-                                'FilePress request timed out'
-                            ).catch(function (error) {
-                                // One retry: the first call can collide with a
-                                // parallel request and return an HTML block page.
-                                console.error('FilePress retry: ' + String(error));
-                                return withTimeout(
-                                    resolveFilepress(entry.url),
-                                    9000,
-                                    'FilePress retry timed out'
-                                );
-                            }).then(function (video) {
-                                return { url: video, quality: String(entry.quality || 'Auto'), referer: entry.url };
-                            });
-                        }).catch(function (error) {
-                            console.error('FilePress pre-fetch failed: ' + String(error));
-                            return null;
-                        });
-                    }))
-                    : Promise.resolve([]);
-
                 // V-Cloud qualities are independent, so resolve them together.
                 // A failed or slow host must not discard streams from others.
-                await Promise.all(hostLinks.map(function (entry) {
-                    return withTimeout(
-                        scan(entry.url, 0, String(entry.quality || 'Auto')),
-                        8000,
-                        'V-Cloud request timed out'
-                    ).catch(function (error) {
+                await Promise.all(hostLinks.map(async function (entry) {
+                    var quality = String(entry.quality || 'Auto');
+
+                    try {
+                        var cloud = await withTimeout(
+                            resolveVCloud(entry.url, quality, url),
+                            9000,
+                            'V-Cloud request timed out'
+                        );
+
+                        if (!cloud.servers.length) {
+                            failures++;
+                            console.error('V-Cloud page exposed no FSL/FSLv2/Pixel server');
+                            return;
+                        }
+
+                        // Same size applies to every mirror of one file.
+                        cloud.servers.forEach(function (server) {
+                            var label = labelWithSize(
+                                'V-Cloud / ' + server.label + ' (' + quality + ')',
+                                cloud.size
+                            );
+
+                            if (seenStreams[server.url]) return;
+                            seenStreams[server.url] = true;
+
+                            found.push(new StreamResult({
+                                url: server.url,
+                                source: label,
+                                quality: quality,
+                                headers: { Referer: cloud.referer }
+                            }));
+                        });
+                    } catch (error) {
                         failures++;
                         console.error('V-Cloud resolution failed: ' + String(error));
-                    });
+                    }
                 }));
 
                 await vdriveEarly;
                 vdriveHandled = true;
 
-                var filled = await earlyFill;
-                var covered = {};
-                found.forEach(function (stream) {
-                    covered[String(stream.quality || '')] = true;
-                });
-
-                filled.forEach(function (item) {
-                    if (!item || !item.url || covered[item.quality] || seenStreams[item.url]) return;
-                    seenStreams[item.url] = true;
-                    covered[item.quality] = true;
-                    found.push(new StreamResult({
-                        url: item.url,
-                        source: 'FilePress / Instant (' + item.quality + ')',
-                        quality: item.quality,
-                        headers: { Referer: item.referer }
-                    }));
-                });
             } else if (isVDrive(url)) {
                 vdriveCandidates.push({ url: url, quality: 'Auto' });
+            } else if (isVCloud(url)) {
+                // A single V-Cloud page: pull its FSL / FSLv2 / Pixel mirrors.
+                try {
+                    var single = await withTimeout(
+                        resolveVCloud(url, initialQuality, url),
+                        9000,
+                        'V-Cloud request timed out'
+                    );
+
+                    single.servers.forEach(function (server) {
+                        if (seenStreams[server.url]) return;
+                        seenStreams[server.url] = true;
+
+                        found.push(new StreamResult({
+                            url: server.url,
+                            source: labelWithSize(
+                                'V-Cloud / ' + server.label + ' (' + initialQuality + ')',
+                                single.size
+                            ),
+                            quality: initialQuality,
+                            headers: { Referer: single.referer }
+                        }));
+                    });
+
+                    if (!single.servers.length) failures++;
+                } catch (error) {
+                    failures++;
+                    console.error('V-Cloud resolution failed: ' + String(error));
+                }
             } else {
                 await withTimeout(
                     scan(url, 0, initialQuality),
@@ -1670,79 +1901,14 @@
                 await addVDriveStreams(vdriveCandidates.slice(0, 4));
             }
 
-            // FilePress/FileBee is used only to fill a quality that V-Cloud and
-            // V-Drive could not supply (for example when 1080P is Cloudflare
-            // blocked), so it never delays the normal fast path.
-            var missingQualityLinks = [];
-
-            if (filepressCandidates.length) {
-                var coveredQualities = {};
-
-                found.forEach(function (stream) {
-                    coveredQualities[String(stream.quality || '')] = true;
-                });
-
-                filepressCandidates.forEach(function (entry) {
-                    var label = String(entry.quality || 'Auto');
-
-                    if (!coveredQualities[label] && missingQualityLinks.length < 2 &&
-                        !missingQualityLinks.some(function (item) { return item.url === entry.url; })) {
-                        missingQualityLinks.push(entry);
-                    }
-                });
-            }
-
-            if (missingQualityLinks.length) {
-                await Promise.all(missingQualityLinks.map(async function (entry) {
-                    try {
-                        var video = await withTimeout(
-                            resolveFilepress(entry.url),
-                            12000,
-                            'FilePress request timed out'
-                        );
-
-                        if (!seenStreams[video]) {
-                            seenStreams[video] = true;
-                            var label = String(entry.quality || 'Auto');
-                            found.push(new StreamResult({
-                                url: video,
-                                source: 'FilePress / Instant (' + label + ')',
-                                quality: label,
-                                headers: { Referer: entry.url }
-                            }));
-                        }
-                    } catch (error) {
-                        failures++;
-                        console.error('FilePress resolution failed: ' + String(error));
-                    }
-                }));
-            }
-
-            // G-Direct (FastDL) is followed only when neither priority cloud
-            // produced anything, so it cannot slow down or outrank them.
-            if (!found.length && fastDlCandidates.length) {
-                await Promise.all(fastDlCandidates.slice(0, 8).map(async function (entry) {
-                    try {
-                        await withTimeout(
-                            scan(entry.url, 0, String(entry.quality || 'Auto')),
-                            8000,
-                            'G-Direct request timed out'
-                        );
-                    } catch (error) {
-                        failures++;
-                        console.error('G-Direct fallback failed: ' + String(error));
-                    }
-                }));
-            }
-
             if (!found.length && failures) {
                 return callback({
                     success: false,
                     errorCode: 'UNKNOWN_ERROR',
                     message:
-                        'No direct stream found; a host page could not ' +
-                        'be loaded. Browser verification or an unsupported ' +
-                        'host may be required.'
+                        'No playable V-Cloud or V-Drive link could be ' +
+                        'resolved for this episode. V-Cloud may be blocked ' +
+                        'by Cloudflare on this network.'
                 });
             }
 
@@ -1763,11 +1929,17 @@
                     }
 
                     if (rankA !== rankB) return rankA - rankB;
-                    function sourceRank(stream) {
-                        var label = String(stream.source || '');
-                        return /^V-Drive\b/i.test(label) ? 2 : /PixelServer/i.test(label) ? 1 : 0;
-                    }
-                    return sourceRank(a) - sourceRank(b);
+
+                    var orderA = serverRank(a);
+                    var orderB = serverRank(b);
+
+                    if (orderA !== orderB) return orderA - orderB;
+
+                    // V-Drive is a separate host family; it follows V-Cloud.
+                    var hostA = /^V-Drive\b/i.test(String(a.source || '')) ? 1 : 0;
+                    var hostB = /^V-Drive\b/i.test(String(b.source || '')) ? 1 : 0;
+
+                    return hostA - hostB;
                 });
 
             callback({
