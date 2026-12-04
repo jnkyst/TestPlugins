@@ -570,6 +570,42 @@
         return items;
     }
 
+    // The meta description is often cut mid-sentence ("... This Netflix").
+    // The page's own SYNOPSIS/PLOT paragraph is the real, complete synopsis.
+    function synopsis(html) {
+        var text = String(html || '');
+
+        var headings = [
+            /(?:SYNOPSIS\s*\/\s*PLOT|STORY\s*LINE|STORYLINE|SYNOPSIS|PLOT)\s*:?/i,
+            /(?:Story|Synopsis)\s*:?/i
+        ];
+
+        for (var h = 0; h < headings.length; h++) {
+            var mark = text.search(headings[h]);
+
+            if (mark < 0) continue;
+
+            var tail = text.slice(mark, mark + 2400);
+            var paragraphs = tail.match(/<p\b[^>]*>([\s\S]{40,700}?)<\/p>/gi) || [];
+
+            for (var p = 0; p < paragraphs.length; p++) {
+                var clean = decode(paragraphs[p].replace(/<[^>]+>/g, ' '))
+                    .replace(/\s+/g, ' ')
+                    .trim();
+
+                if (
+                    clean.length >= 60 &&
+                    !/download|screenshot|password|join us|telegram/i.test(clean) &&
+                    !/^\*\*|^\u2705/.test(clean)
+                ) {
+                    return clean;
+                }
+            }
+        }
+
+        return '';
+    }
+
     function meta(html, key) {
         var tags = html.match(/<meta\b[^>]*>/gi) || [];
 
@@ -589,6 +625,54 @@
     // =====================================
     // SEARCH HELPERS
     // =====================================
+
+    // A pasted post link is not a search term. Recognise it and answer with
+    // that post itself instead of asking the site to search for a URL.
+    function postFromUrl(value) {
+        var link = decode(String(value || '')).trim();
+
+        if (!/^https?:\/\//i.test(link)) return '';
+
+        var host = hostOf(link);
+        if (!/vegamovies|vglist|vegadrive/i.test(host) && !isKnownHost(host)) return '';
+
+        link = absolute(link).split('#')[0].split('?')[0];
+
+        // Post permalinks are one path segment; ignore home/category pages.
+        var path = link.replace(/^https?:\/\/[^/]+/i, '');
+
+        if (path.length < 6 || /^\/(?:category|tag|web-series|movies-by|movies|anime|page|wp-)/i.test(path)) {
+            return '';
+        }
+
+        return link;
+    }
+
+    // Build the same item shape the rest of the plugin returns for one post.
+    async function itemFromUrl(url) {
+        // absolute() points site links at the configured baseUrl, which is the
+        // portal. Move the post path onto the resolved content origin first,
+        // otherwise the portal's own "Welcome to Vegamovies" page comes back.
+        var root = await ensureSite();
+        var path = url.replace(/^https?:\/\/[^/]+/i, '');
+
+        if (root && url.indexOf(root) !== 0) url = root + path;
+
+        var html = await get(url);
+
+        if (!/<h1\b[^>]*>[\s\S]{3,}?<\/h1>/i.test(html)) {
+            var moved = siteRoot();
+
+            if (moved && url.indexOf(moved) !== 0) {
+                url = moved + path;
+                html = await get(url);
+            }
+        }
+
+        if (!/<h1\b/i.test(html)) throw new Error('Post could not be read');
+
+        return itemFromHtml(html, url);
+    }
 
     async function searchItems(term, pageNumber) {
         var root = await ensureSite();
@@ -740,6 +824,18 @@
                 });
             }
 
+            // Pasting a post link should open that post, not search for it.
+            var direct = postFromUrl(term);
+
+            if (direct) {
+                var single = await itemFromUrl(direct);
+
+                return callback({
+                    success: true,
+                    data: single ? [single] : []
+                });
+            }
+
             var pageNumber = Math.max(
                 1,
                 parseInt(page, 10) || 1
@@ -884,6 +980,19 @@
                 html = await get(url);
             }
 
+            callback({
+                success: true,
+                data: await itemFromHtml(html, url)
+            });
+        } catch (error) {
+            fail(callback, error);
+        }
+    }
+
+    // Shared post -> MultimediaItem mapping. Used by load() and by search()
+    // when the query is itself a post link.
+    async function itemFromHtml(html, url) {
+        {
             var heading =
                 (html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/i) || [])[0];
 
@@ -934,17 +1043,13 @@
                 type: itemType,
                 year: yearOf(title),
                 description:
-                    meta(html, 'description') ||
-                    meta(html, 'og:description'),
+                    synopsis(html) ||
+                    meta(html, 'og:description') ||
+                    meta(html, 'description'),
                 episodes: episodes
             });
 
-            callback({
-                success: true,
-                data: item
-            });
-        } catch (error) {
-            fail(callback, error);
+            return item;
         }
     }
 
