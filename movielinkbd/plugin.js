@@ -2204,6 +2204,9 @@ console.error('Source page online check failed: ' + String(err));
 }
 }
 
+// If direct online streams exist on the post, serve them exclusively.
+// Otherwise, fall back to scanning mirrors (FSL, V-Cloud, HubCloud, etc.).
+if (!found.length) {
 async function scan(page, depth, quality) {
 if (seenPages[page] || depth > 3) {
 return;
@@ -2520,6 +2523,7 @@ message:
 'host may be required.'
 });
 }
+} // end if (!found.length) mirror fallback
 
 var sortedStreams = found
 .filter(function (stream) {
