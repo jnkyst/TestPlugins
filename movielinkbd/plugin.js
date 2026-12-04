@@ -1272,7 +1272,12 @@ return Object.keys(entries).map(function (key) {
 var ep = entries[key];
 var name = ep.first === ep.last ? 'Episode ' + ep.first : 'Episodes ' + ep.first + '–' + ep.last + ' (combined file)';
 if (ep.variant) name += ' - ' + ep.variant;
-var fallbackUrl = seriesUrl.split('#')[0] + '#skyepisode=' + encodeURIComponent(JSON.stringify(ep.links));
+var epPayload = {
+s: ep.season,
+e: ep.first,
+l: ep.links
+};
+var fallbackUrl = seriesUrl.split('#')[0] + '#skyepisode=' + encodeURIComponent(JSON.stringify(epPayload));
 var fastDirect = ep.links.find(function (entry) {
 return entry && isFastDl(entry.url);
 });
@@ -1785,6 +1790,8 @@ return match ? match[1].replace(/\s+/g, ' ').toUpperCase() : '';
 function sourcePriority(stream) {
 var label = String(stream.source || '');
 
+if (/^MovieLink Online\s*\(MP4\b/i.test(label)) return -2;
+if (/^MovieLink Online\s*\(HLS\b/i.test(label)) return -1;
 if (/^FSL Server\b/i.test(label)) return 0;
 if (/^V-Cloud \/ Direct\b/i.test(label) || /^G-Direct\b/i.test(label) || /^Direct\b/i.test(label)) return 1;
 if (/Pixel\s*Server/i.test(label)) return 3;
@@ -2055,6 +2062,70 @@ return urls;
 // LOAD STREAMS
 // =====================================
 
+// Extract online streams (MP4 and HLS) from the embedded watch player
+async function resolveOnlineStreams(postUrl, postHtml, targetEpisode) {
+var onlineStreams = [];
+if (!postHtml) return onlineStreams;
+
+var iframeMatch = postHtml.match(/<iframe\b[^>]*id=["']mlbdHdFrame["'][^>]*src=["']([^"']+)["']/i) ||
+postHtml.match(/<iframe\b[^>]*src=["']([^"']*\/p\/[^"']+)["']/i);
+
+if (!iframeMatch) return onlineStreams;
+
+var playerPath = iframeMatch[1];
+var playerUrl = pageUrl(playerPath, postUrl);
+if (!playerUrl) return onlineStreams;
+
+try {
+var playerHtml = await get(playerUrl);
+var pd2Match = playerHtml.match(/window\.__PD2\s*=\s*(\{[\s\S]*?\});\s*(?:window\.|var\s|<|\n)/);
+if (!pd2Match) return onlineStreams;
+
+var pd2 = JSON.parse(pd2Match[1]);
+var episodes = Array.isArray(pd2.episodes) ? pd2.episodes : [];
+var epObj = null;
+
+if (targetEpisode && episodes.length > 0) {
+epObj = episodes.find(function (e) {
+return Number(e.number) === Number(targetEpisode) ||
+Number(e.num_end) === Number(targetEpisode);
+}) || episodes[Number(targetEpisode) - 1] || episodes[0];
+} else if (episodes.length > 0) {
+epObj = episodes[0];
+}
+
+var mp4Url = (epObj && epObj.mp4) || pd2.mp4 || '';
+var masterUrl = (epObj && epObj.master) || pd2.master || '';
+
+var defaultHeaders = {
+'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+'Referer': base() + '/'
+};
+
+if (mp4Url && mediaUrl(mp4Url)) {
+onlineStreams.push({
+url: mp4Url,
+source: 'MovieLink Online (MP4)',
+quality: '1080P',
+headers: defaultHeaders
+});
+}
+
+if (masterUrl && /^https?:\/\//i.test(masterUrl)) {
+onlineStreams.push({
+url: masterUrl,
+source: 'MovieLink Online (HLS)',
+quality: 'Auto',
+headers: defaultHeaders
+});
+}
+} catch (e) {
+console.error('Online player stream extraction failed: ' + String(e));
+}
+
+return onlineStreams;
+}
+
 async function loadStreams(url, callback) {
 await ensureBase();
 url = normalizeSiteUrl(url);
@@ -2063,11 +2134,19 @@ try {
 var marker = '#skyepisode=';
 var markerIndex = url.indexOf(marker);
 var episodeLinks = null;
+var targetEpisodeNum = null;
 
 if (markerIndex >= 0) {
-episodeLinks = JSON.parse(
+var parsedMarker = JSON.parse(
 decodeURIComponent(url.slice(markerIndex + marker.length))
 );
+
+if (Array.isArray(parsedMarker)) {
+episodeLinks = parsedMarker;
+} else if (parsedMarker && typeof parsedMarker === 'object') {
+episodeLinks = Array.isArray(parsedMarker.l) ? parsedMarker.l : [];
+targetEpisodeNum = parsedMarker.e || null;
+}
 
 url = url.slice(0, markerIndex);
 
@@ -2110,6 +2189,19 @@ source: source,
 quality: quality,
 headers: headers
 }));
+}
+
+// Check for direct on-page online streams (watch player embed)
+if (isSourcePage(url)) {
+try {
+var sourceHtml = await get(url);
+var online = await resolveOnlineStreams(url, sourceHtml, targetEpisodeNum);
+online.forEach(function (s) {
+addStream(s.url, s.source, s.quality, s.headers);
+});
+} catch (err) {
+console.error('Source page online check failed: ' + String(err));
+}
 }
 
 async function scan(page, depth, quality) {
