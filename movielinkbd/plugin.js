@@ -478,10 +478,10 @@ async function rediscover(failingOrigin) {
 			.replace(/^www\./, '');
 
 		if (!host || host === failing || seen[host]) return;
-		// MovieLinkBD domains only; the guide's "web app" page is
-		// never a content host.
+		// MovieLinkBD domains only; the guide's "web app" page and
+		// the permanently dead movielinkbd.tv apex are never valid targets.
 		if (!/(^|\.)movielinkbd\.[a-z.]+$/.test(host)) return;
-		if (host === 'movielinkbd.app') return;
+		if (host === 'movielinkbd.app' || host === 'movielinkbd.tv') return;
 
 		seen[host] = true;
 		candidates.push('https://' + host);
@@ -505,14 +505,27 @@ async function rediscover(failingOrigin) {
 	}
 
 	if (guideOrigin) {
+		var prevBase = base();
+		var prevManifestBase = (manifest && manifest.baseUrl) || '';
 		try {
 			var guideBody = await get(guideOrigin.replace(/\/+$/, '') + '/', 1);
 
 			var guideResolved = ((base().match(/^https?:\/\/([^\/]+)/i) || [])[1] || '')
 				.toLowerCase()
 				.replace(/^www\./, '');
-			if (guideResolved && guideResolved !== failing) {
+			if (guideResolved && guideResolved !== failing && (!challengeWall || guideResolved !== 'movielinkbd.tv')) {
 				return true;
+			}
+
+			// If under a challenge wall and noteOrigin resolved to dead movielinkbd.tv, revert it
+			if (challengeWall && guideResolved === 'movielinkbd.tv') {
+				liveOrigin = prevBase;
+				try {
+					if (manifest && typeof manifest === 'object') {
+						manifest.baseUrl = prevManifestBase;
+						lastManifestBase = prevManifestBase;
+					}
+				} catch (_) {}
 			}
 
 			// Already evaluated above; do not fetch it twice below.
