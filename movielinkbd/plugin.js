@@ -93,14 +93,15 @@ host = declaredParts[2];
 
 // 3) Landing/primary apex pages (movielinkbd.com, movielinkbd.info)
 //    declare themselves canonical but link out to the real content
-//    host - a subdomain (xyz.movielinkbd.at) OR another apex
-//    (movielinkbd.tv). Upgrade only when the page carries no listing
-//    markup (a true landing), and pick the most-linked non-self
-//    movielinkbd host so mirror/CDN noise can't win.
+//    host - a rotating subdomain (e.g. t5rxnm.movielinkbd.cx) OR another apex
+//    (movielinkbd.tv). When a subdomain is available on the landing page,
+//    it is the active content host and always takes precedence over apex
+//    mirrors. Upgrade only when the page carries no listing markup.
 var isApexHost = !!host && /^movielinkbd\.[a-z.]+$/i.test(host);
 
 if (body && (!host || (isApexHost && !listingScope(body)))) {
 var counts = {};
+var subCounts = {};
 var hostRe =
 /https:\/\/([a-z0-9-]+\.movielinkbd\.[a-z.]+|movielinkbd\.[a-z.]+)/gi;
 var hit;
@@ -108,16 +109,23 @@ var hit;
 while ((hit = hostRe.exec(body)) !== null) {
 var candidate = hit[1].toLowerCase();
 if (candidate === String(host || '').toLowerCase()) continue;
+if (candidate === 'movielinkbd.app') continue;
 counts[candidate] = (counts[candidate] || 0) + 1;
+if (/^[a-z0-9-]+\.movielinkbd\.[a-z.]+$/i.test(candidate) && !/^www\./i.test(candidate)) {
+subCounts[candidate] = (subCounts[candidate] || 0) + 1;
+}
 }
 
 var best = '';
 var bestCount = 0;
 
-for (var hostKey in counts) {
-if (counts[hostKey] > bestCount) {
+// Prefer the live content subdomain if present on the landing page
+var targetMap = Object.keys(subCounts).length > 0 ? subCounts : counts;
+
+for (var hostKey in targetMap) {
+if (targetMap[hostKey] > bestCount) {
 best = hostKey;
-bestCount = counts[hostKey];
+bestCount = targetMap[hostKey];
 }
 }
 
@@ -162,6 +170,11 @@ var landingHtml = '';
 
 async function ensureBase() {
 var configured = String((manifest && manifest.baseUrl) || '');
+
+// If liveOrigin is already set to an active content host, ensureBase is satisfied
+if (liveOrigin && !/^https?:\/\/movielinkbd\.[a-z.]+$/i.test(liveOrigin)) {
+return;
+}
 
 if (bootstrapDone && configured === bootstrappedFrom) {
 return;
@@ -341,6 +354,17 @@ return false;
 
 function normalizeSiteUrl(url) {
 if (!isSiteUrl(url)) return String(url || '');
+
+// If liveOrigin is not set yet, check if url already points to an active content subdomain.
+// If it does, record it as liveOrigin so we don't accidentally downgrade it to an apex landing domain.
+var hostMatch = (String(url || '').match(/^https?:\/\/([^\/:?#]+)/i) || [])[1] || '';
+hostMatch = hostMatch.toLowerCase().replace(/^www\./i, '');
+if (/^[a-z0-9-]+\.movielinkbd\.[a-z.]+$/i.test(hostMatch) && !/^(com|info|at|de|tv)$/i.test(hostMatch.split('.').pop())) {
+if (!liveOrigin) {
+liveOrigin = 'https://' + hostMatch;
+}
+}
+
 return String(url).replace(/^https?:\/\/[^\/]+/i, base());
 }
 
@@ -643,9 +667,11 @@ var status = Number(response.status) || 0;
 		// A Cloudflare interstitial ("Just a moment...") can arrive with
 		// a 2xx status; treat it as a failed attempt so it is retried
 		// instead of being parsed as real content.
+		// Note: only match true challenge walls, not normal pages with Cloudflare Turnstile/challenge scripts in the footer.
 		if (
 			/<title[^>]*>\s*Just a moment/i.test(body) ||
-			/cdn-cgi\/challenge-platform/i.test(body)
+			/cf-chl-test/i.test(body) ||
+			(body.length < 5000 && /cdn-cgi\/challenge-platform/i.test(body))
 		) {
 			lastError = new Error('HTTP request failed: Cloudflare challenge');
 			challengeWall = true;
@@ -775,14 +801,25 @@ function yearOf(title) {
 	return match ? Number(match[1]) : undefined;
 }
 
+function reply(callback, result) {
+if (typeof callback === 'function') {
+callback(result);
+}
+return result;
+}
+
 function fail(callback, error) {
-callback({
+var result = {
 success: false,
 errorCode: 'UNKNOWN_ERROR',
 message: String(
 error && error.message ? error.message : error
 )
-});
+};
+if (typeof callback === 'function') {
+callback(result);
+}
+return result;
 }
 
 // =====================================
@@ -1165,12 +1202,12 @@ data[section.name] = results[index].items;
 }
 });
 
-callback({
+return reply(callback, {
 success: true,
 data: data
 });
 } catch (error) {
-fail(callback, error);
+return fail(callback, error);
 }
 }
 
@@ -1188,7 +1225,7 @@ try {
 var term = String(query || '').trim();
 
 if (!term) {
-return callback({
+return reply(callback, {
 success: true,
 data: []
 });
@@ -1199,12 +1236,12 @@ var pageNumber = Math.max(
 parseInt(page, 10) || 1
 );
 
-callback({
+return reply(callback, {
 success: true,
 data: await searchItems(term, pageNumber)
 });
 } catch (error) {
-fail(callback, error);
+return fail(callback, error);
 }
 }
 
@@ -1531,6 +1568,7 @@ return null;
 }
 
 async function load(url, callback) {
+url = normalizeSiteUrl(url);
 await ensureBase();
 url = normalizeSiteUrl(url);
 
@@ -1642,12 +1680,12 @@ description: description,
 episodes: episodes
 });
 
-callback({
+return reply(callback, {
 success: true,
 data: item
 });
 } catch (error) {
-fail(callback, error);
+return fail(callback, error);
 }
 }
 
@@ -2136,6 +2174,7 @@ return onlineStreams;
 }
 
 async function loadStreams(url, callback) {
+url = normalizeSiteUrl(url);
 await ensureBase();
 url = normalizeSiteUrl(url);
 
@@ -2165,7 +2204,7 @@ throw new Error('Invalid episode data');
 }
 
 if (!episodeLinks && mediaUrl(url)) {
-return callback({
+return reply(callback, {
 success: true,
 data: [
 new StreamResult({
@@ -2200,27 +2239,10 @@ headers: headers
 }));
 }
 
-// Check for direct on-page online streams (watch player embed)
-if (isSourcePage(url)) {
-try {
-var sourceHtml = await get(url);
-var online = await resolveOnlineStreams(url, sourceHtml, targetEpisodeNum);
-online.forEach(function (s) {
-addStream(s.url, s.source, s.quality, s.headers);
-});
-} catch (err) {
-console.error('Source page online check failed: ' + String(err));
-}
-}
-
-// If direct online streams exist on the post, serve them exclusively.
-// Otherwise, fall back to scanning mirrors (FSL, V-Cloud, HubCloud, etc.).
-if (!found.length) {
 async function scan(page, depth, quality) {
 if (seenPages[page] || depth > 3) {
 return;
 }
-
 seenPages[page] = true;
 
 var html;
@@ -2494,6 +2516,19 @@ console.error('GDFlix fallback failed: ' + String(error));
 }
 }
 
+// Also check embedded watch player for online streams if available on the post
+if (isSourcePage(url)) {
+try {
+var sourceHtml = await get(url);
+var online = await resolveOnlineStreams(url, sourceHtml, targetEpisodeNum);
+online.forEach(function (s) {
+addStream(s.url, s.source, s.quality, s.headers);
+});
+} catch (err) {
+// ignore
+}
+}
+
 // Offer V-Drive after V-Cloud as a playback backup. Playback failures occur
 // in the player after this function returns and cannot be detected here.
 if (vdriveCandidates.length) {
@@ -2511,7 +2546,7 @@ console.error('V-Drive fallback failed: ' + String(error));
 }
 
 if (!found.length && archiveOnly) {
-return callback({
+return reply(callback, {
 success: false,
 errorCode: 'UNKNOWN_ERROR',
 message:
@@ -2523,7 +2558,7 @@ message:
 }
 
 if (!found.length && failures) {
-return callback({
+return reply(callback, {
 success: false,
 errorCode: 'UNKNOWN_ERROR',
 message:
@@ -2532,7 +2567,7 @@ message:
 'host may be required.'
 });
 }
-} // end if (!found.length) mirror fallback
+
 
 var sortedStreams = found
 .filter(function (stream) {
@@ -2560,12 +2595,12 @@ return -1;
 return rankA - rankB;
 });
 
-callback({
+return reply(callback, {
 success: true,
 data: sortedStreams
 });
 } catch (error) {
-fail(callback, error);
+return fail(callback, error);
 }
 }
 
