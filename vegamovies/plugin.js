@@ -1239,6 +1239,10 @@
         function push(label, url, server) {
             if (!url) return;
             url = decode(url).trim();
+            if (server === 'pixel') {
+                var pixelId = url.match(/^https?:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)\/?(?:[?#].*)?$/i);
+                if (pixelId) url = 'https://pixeldrain.dev/api/file/' + pixelId[1];
+            }
             if (!/^https?:\/\//i.test(url) || seen[url]) return;
             seen[url] = true;
             results.push({ label: label, url: url, server: server });
@@ -1302,7 +1306,10 @@
         var anyPixel = String(html).match(
             /href=["'](https:\/\/[^"']*(?:pixel|pxl)[^"']*\/[^"']*)["']/i
         );
-        if (anyPixel && /pixel|pxl/i.test(hostOf(anyPixel[1]))) {
+        // A generic pixel-looking anchor may be a placeholder or unrelated
+        // page. Prefer an explicit assigned server; only use this as fallback.
+        if (anyPixel && /pixel|pxl/i.test(hostOf(anyPixel[1])) &&
+            !results.some(function (entry) { return entry.server === 'pixel'; })) {
             push('Pixel', anyPixel[1], 'pixel');
         }
 
@@ -1355,7 +1362,7 @@
 
         // Open the generate page when the share page has no mirrors yet.
         if (!streams.length) {
-            var next = cloudPageHtml(html, page);
+            var next = tokenPage(html, page) || cloudPageHtml(html, page);
 
             if (next) {
                 var second = await safeGet(next, {
@@ -1374,6 +1381,7 @@
 
                     if (!size && nested.size) size = nested.size;
                     if (!size) size = sizeFromHtml(secondHtml);
+                    if (nested.servers.length) page = next;
                 }
             }
         }
@@ -1381,7 +1389,7 @@
         return {
             size: size || '',
             servers: streams,
-            referer: referer || page
+            referer: page
         };
     }
 
@@ -1490,7 +1498,8 @@
         if (!match) return '';
 
         try {
-            var decodedUrl = base64Decode(base64Decode(match[1]));
+            var decodedUrl = base64Decode(match[1]);
+            if (!/^https?:\/\//i.test(decodedUrl)) decodedUrl = base64Decode(decodedUrl);
 
             var cleanPage = page
                 .split('?')[0]
@@ -1786,6 +1795,15 @@
                     return;
                 }
 
+                // A series post links to multiple episodes. Scanning it as a
+                // movie mixes different episodes into one stream list.
+                if (depth === 0 && !episodeLinks && isSourcePage(page)) {
+                    var heading = (html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/i) || [])[0] || '';
+                    if (heading && kind(cleanTitle(heading), page) === 'series') {
+                        throw new Error('This is a series page. Run load first, then call loadStreams with the URL of the episode you want.');
+                    }
+                }
+
                 quality = qualityFrom(html, quality);
 
                 var links = extractLinks(html, page);
@@ -1908,7 +1926,7 @@
                     try {
                         var resolved = await withTimeout(
                             resolveVDrive(entry.url),
-                            9000,
+                            18000,
                             'V-Drive request timed out'
                         );
 
@@ -2055,6 +2073,7 @@
                     75000,
                     'Host request timed out'
                 ).catch(function (error) {
+                    if (/^This is a series page\./.test(String(error && error.message || ''))) throw error;
                     failures++;
                     console.error('Host resolution failed: ' + String(error));
                 });
