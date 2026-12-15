@@ -348,7 +348,7 @@
 
             var timer = setTimeout(function () {
                 if (!finished) fail(new Error('Request timed out: ' + url));
-            }, 15000);
+            }, /\/\/[^/]*vcloud\./i.test(url) ? 60000 : 15000);
 
             function done(response) {
                 if (finished) return;
@@ -1961,7 +1961,7 @@
                     try {
                         var cloud = await withTimeout(
                             resolveVCloud(entry.url, quality, url),
-                            9000,
+                            75000,
                             'V-Cloud request timed out'
                         );
 
@@ -2004,7 +2004,7 @@
                 try {
                     var single = await withTimeout(
                         resolveVCloud(url, initialQuality, url),
-                        9000,
+                        75000,
                         'V-Cloud request timed out'
                     );
 
@@ -2031,7 +2031,7 @@
             } else {
                 await withTimeout(
                     scan(url, 0, initialQuality),
-                    8000,
+                    75000,
                     'Host request timed out'
                 ).catch(function (error) {
                     failures++;
