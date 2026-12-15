@@ -1256,6 +1256,17 @@
             return attr(tag, 'href');
         }
 
+        // Prefer explicit server labels: current V-Cloud pages use R2.dev
+        // URLs and may not use an id that identifies the server.
+        var anchors = String(html || '').match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+        anchors.forEach(function (anchor) {
+            var opening = (anchor.match(/^<a\b[^>]*>/i) || [])[0] || '';
+            var name = text(anchor);
+            var href = attr(opening, 'href');
+            if (/\bfsl\s*[- ]?v2\b/i.test(name)) push('FSLv2', href, 'fslv2');
+            else if (/\bfsl\b/i.test(name)) push('FSL', href, 'fsl');
+        });
+
         // 1. FSL Server — Cloudflare R2 signed file (id="fsl" or any R2 link).
         push('FSL', attrUrl('fsl'), 'fsl');
 
@@ -1528,6 +1539,9 @@
     // V-Cloud and HubCloud-style pages print the size in the page title or
     // the file card: "... - Size 2.05 GB".
     function sizeFromHtml(html) {
+        var plainSize = text(html).match(/\bSize\s*[:–-]?\s*(\d+(?:\.\d+)?\s*[KMGT]i?B)\b/i);
+        if (plainSize) return sizeFromText(plainSize[1]);
+
         var patterns = [
             /Size\s*[:–-]?\s*(\d+(?:\.\d+)?\s*[KMGT]i?B)/i,
             /File Size[\s\S]{1,120}?>\s*(\d+(?:\.\d+)?\s*[KMGT]i?B)\s*</i,
@@ -1812,10 +1826,17 @@
                     if (mediaUrl(link) && !seenStreams[link]) {
                         seenStreams[link] = true;
 
+                        var serverLabel = 'Direct';
+                        if (isVCloud(page)) {
+                            var identified = extractServerLinks(html).servers.filter(function (server) {
+                                return server.url === link;
+                            })[0];
+                            if (identified) serverLabel = identified.label;
+                        }
                         found.push(
                             new StreamResult({
                                 url: link,
-                                source: labelWithSize('V-Cloud / Direct (' + quality + ')', sizeFromHtml(html)),
+                                source: labelWithSize('V-Cloud / ' + serverLabel + ' (' + quality + ')', sizeFromHtml(html)),
                                 quality: quality,
                                 headers: { Referer: page }
                             })
