@@ -1,10 +1,10 @@
 {
   "packageName": "com.jnkyst.repo.vegamovies",
   "name": "VegaMovies",
-  "version": 15,
+  "version": 16,
   "description": "Provider for VegaMovies (Bollywood, Hollywood & Hindi Dubbed)",
   "author": "Jnkyst",
-  "baseUrl": "https://vglist.pics/",
+  "baseUrl": "https://vegamovies.is/",
   "authors": [
     "Jnkyst"
   ],

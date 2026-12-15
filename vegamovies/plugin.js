@@ -120,10 +120,10 @@
         }
 
         if (url.charAt(0) === '/') {
-            return base() + url;
+            return siteRoot() + url;
         }
 
-        return url ? base() + '/' + url : '';
+        return url ? siteRoot() + '/' + url : '';
     }
 
     // =====================================
@@ -165,6 +165,15 @@
             return '';
         }
 
+        // Some portal pages store their destination in a Base64 variable and
+        // redirect with JavaScript. Read the literal, not arbitrary scripts.
+        var encodedTarget = portal.match(/\b(?:const|let|var)\s+encodedTarget\s*=\s*["']([A-Za-z0-9+\/_=-]+)["']/i);
+        var landing = '';
+        if (encodedTarget) {
+            var decodedTarget = base64Decode(encodedTarget[1].replace(/-/g, '+').replace(/_/g, '/'));
+            if (/^https?:\/\/[^\s/]+(?:[\/?#][^\s]*)?$/i.test(decodedTarget)) landing = decodedTarget;
+        }
+
         // Prefer the card whose title mentions Hollywood.
         var cardHref = '';
         var cards = portal.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
@@ -183,22 +192,23 @@
             if (raw) cardHref = absolute(raw[1]);
         }
 
-        if (!cardHref) {
-            console.error('Hollywood Movies section link not found');
-            return '';
+        if (!cardHref && !landing) {
+            // A directly configured catalogue needs no portal traversal.
+            if (/\bid=["']moviesGridMain["']/i.test(portal)) return setSiteRoot(base());
+            throw new Error('Catalogue link not found at configured baseUrl');
         }
 
         var html = '';
-
-        try {
-            html = await get(cardHref);
-        } catch (error) {
-            console.error('Hollywood section request failed: ' + String(error));
-            return '';
+        if (!landing) {
+            try {
+                html = await get(cardHref);
+            } catch (error) {
+                console.error('Hollywood section request failed: ' + String(error));
+                return '';
+            }
         }
 
         // Hop 1: meta refresh (or a plain link) to the landing domain.
-        var landing = '';
         var refresh = html.match(/http-equiv=["']refresh["'][^>]*content=["'][^"']*url=([^"';]+)/i);
 
         if (refresh) {
