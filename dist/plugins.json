@@ -96,11 +96,11 @@
   {
     "packageName": "com.jnkyst.repo.mplayer",
     "name": "MPlayer",
-    "version": 1,
-    "baseUrl": "https://www.mxplayer.in",
+    "version": 2,
+    "baseUrl": "https://www.primevideo.com/collection/streamfree",
     "description": "Watch movies and series from M Player",
     "authors": [
-      "IGRIS"
+      "Jnkyst"
     ],
     "languages": [
       "hi",
@@ -136,7 +136,7 @@
   {
     "packageName": "com.jnkyst.repo.vegamovies",
     "name": "VegaMovies",
-    "version": 18,
+    "version": 19,
     "description": "Provider for VegaMovies (Bollywood, Hollywood & Hindi Dubbed)",
     "author": "Jnkyst",
     "baseUrl": "https://vegamovies.is/",
