@@ -5,18 +5,36 @@
   var SITE_URL = "https://www.mxplayer.in";
   var IMAGE_CDN = "https://qqcdnpictest.mxplay.com/";
   var VIDEO_CDN = "https://d3sgzbosmwirao.cloudfront.net/";
-  var HOME_TAB_ID = "87c3ddc974dcf12294e9412bec44b097";
   var USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
   var MAX_SEASONS = 20;
   var MAX_PAGES = 20;
 
-  var HOME_ROWS = [
-    { name: "Crime Shows", params: { type: 2, genreFilterIds: "b413dff55bdad743c577a8bea3b65044" } },
-    { name: "Drama Shows", params: { type: 2, genreFilterIds: "48efa872f6f17facebf6149dfc536ee1" } },
-    { name: "Thriller Shows", params: { type: 2, genreFilterIds: "2dd5daf25be5619543524f360c73c3d8" } },
-    { name: "Hindi Movies", params: { type: 1, browseLangFilterIds: "hi" } },
-    { name: "Telugu Movies", params: { type: 1, browseLangFilterIds: "te" } }
+  var HOME_SECTIONS = [
+    {
+      name: "Recently added: Watch for Free",
+      sectionId: "ffd4a7663b952dcd7b203796721163e0",
+      tabId: "87c3ddc974dcf12294e9412bec44b097",
+      sectionName: "Recently Added"
+    },
+    {
+      name: "Top 10: Watch for Free",
+      sectionId: "8f0e63768da35e380ff82742186ca915",
+      tabId: "08f8fce450d1ecf00efa820f611cf57b",
+      sectionName: "Top 10"
+    },
+    {
+      name: "Trending in VDesi: Watch for Free",
+      sectionId: "08e5f8bc314c71dc9df1c5aab7b998a3",
+      tabId: "2314f9c343fc26de17fe0541e83a49df",
+      sectionName: "Trending Vdesi on MX"
+    },
+    {
+      name: "Trending Movies: Watch for Free",
+      sectionId: "466d1ea9ca5e047cdab7234cc1a40366",
+      tabId: "08f8fce450d1ecf00efa820f611cf57b",
+      sectionName: "Trending Movies"
+    }
   ];
 
   var manifestData = typeof manifest !== "undefined" && manifest ? manifest : {};
@@ -71,6 +89,15 @@
     } catch (_) {
       return value;
     }
+  }
+
+  function addQuery(params, query) {
+    var pairs = String(query || "").split("&");
+    for (var i = 0; i < pairs.length; i++) {
+      var eq = pairs[i].indexOf("=");
+      if (eq > 0) params[safeDecode(pairs[i].slice(0, eq))] = safeDecode(pairs[i].slice(eq + 1));
+    }
+    return params;
   }
 
   function capitalize(value) {
@@ -718,16 +745,9 @@
     var items = [];
 
     do {
-      var params = { type: "season", id: seasonId, sortOrder: 0 };
-      if (next) {
-        var pairs = String(next).split("&");
-        for (var i = 0; i < pairs.length; i++) {
-          var eq = pairs[i].indexOf("=");
-          if (eq > 0) params[safeDecode(pairs[i].slice(0, eq))] = safeDecode(pairs[i].slice(eq + 1));
-        }
-      }
-
-      var data = await requestJson(apiUrl("/detail/tab/tvshowepisodes", params));
+      var data = await requestJson(
+        apiUrl("/detail/tab/tvshowepisodes", addQuery({ type: "season", id: seasonId, sortOrder: 0 }, next))
+      );
       items = asArray(data && data.items);
       for (var k = 0; k < items.length; k++) {
         var episode = items[k];
@@ -985,37 +1005,17 @@
   async function getHome(cb) {
     var result;
     try {
-      var jobs = [fetchHomeTabRows()].concat(HOME_ROWS.map(fetchBrowseRow));
-      var settled = await Promise.all(jobs.map(function (job) {
-        return job.then(function (rows) {
-          return rows;
+      var settled = await Promise.all(HOME_SECTIONS.map(function (section) {
+        return fetchSectionItems(section).then(function (items) {
+          return { name: section.name, items: items };
         }, function () {
-          return [];
+          return { name: section.name, items: [] };
         });
       }));
 
-      var rows = [];
-      var seen = {};
-      for (var i = 0; i < settled.length; i++) {
-        for (var j = 0; j < settled[i].length; j++) {
-          var row = settled[i][j];
-          var items = [];
-          for (var k = 0; k < row.items.length; k++) {
-            var key = row.items[k].id || row.items[k].url;
-            if (!key || seen[key]) continue;
-            seen[key] = true;
-            items.push(row.items[k]);
-          }
-          if (items.length) rows.push({ name: row.name, items: items });
-        }
-      }
-
       var data = {};
-      for (var r = 0; r < rows.length; r++) {
-        if (rows[r].name === "Trending") data.Trending = rows[r].items;
-      }
-      for (var s = 0; s < rows.length; s++) {
-        if (rows[s].name !== "Trending") data[rows[s].name] = rows[s].items;
+      for (var i = 0; i < settled.length; i++) {
+        if (settled[i].items.length) data[settled[i].name] = settled[i].items;
       }
 
       result = { success: true, data: data };
@@ -1026,26 +1026,41 @@
     return result;
   }
 
-  async function fetchHomeTabRows() {
-    var data = await requestJson(apiUrl("/home/tab/" + HOME_TAB_ID, { pageSize: 20 }));
-    var body = data && data.data && typeof data.data === "object" ? data.data : data;
-    var sections = asArray(body && body.sections);
-    var rows = [];
-    for (var i = 0; i < sections.length; i++) {
-      var section = sections[i];
-      var name = String((section && section.name) || "").trim();
-      var items = mapItems(section && section.items);
-      if (!name || !items.length) continue;
-      rows.push({ name: /^trend/i.test(name) ? "Trending" : name, items: items });
+  async function fetchSectionItems(section) {
+    var items = [];
+    try {
+      var data = await requestJson(apiUrl("/list/" + section.sectionId));
+      items = mapItems(data && data.items);
+    } catch (_) {}
+    if (!items.length) {
+      try {
+        items = await findSectionItems(section);
+      } catch (_) {}
     }
-    return rows;
+    return items;
   }
 
-  async function fetchBrowseRow(row) {
-    var params = Object.assign({ pageNum: 1, pageSize: 20, isCustomized: "true" }, row.params);
-    var data = await requestJson(apiUrl("/detail/browseItem", params));
-    var items = mapItems(data && data.items);
-    return items.length ? [{ name: row.name, items: items }] : [];
+  async function findSectionItems(section) {
+    var wanted = String(section.sectionName || "").toLowerCase();
+    var next = null;
+    var pages = 0;
+    var pageSize = 20;
+
+    while (pages < 10) {
+      pages++;
+      var data = await requestJson(apiUrl("/home/tab/" + section.tabId, addQuery({ pageSize: pageSize }, next)));
+      var body = data && data.data && typeof data.data === "object" ? data.data : data;
+      var sections = asArray(body && body.sections);
+      for (var i = 0; i < sections.length; i++) {
+        if (String((sections[i] && sections[i].name) || "").toLowerCase() === wanted) {
+          return mapItems(sections[i].items);
+        }
+      }
+      next = isNonEmptyString(body && body.next) ? body.next : null;
+      if (!next || !sections.length) break;
+      pageSize = 4;
+    }
+    return [];
   }
 
   /**
