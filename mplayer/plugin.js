@@ -422,6 +422,19 @@
     return new MultimediaItem(options);
   }
 
+  var streamCache = {};
+  var streamCacheSize = 0;
+
+  function cacheStream(id, stream) {
+    if (!id || !stream || typeof stream !== "object") return;
+    if (!streamCache[id]) streamCacheSize++;
+    streamCache[id] = stream;
+    if (streamCacheSize > 2000) {
+      streamCache = {};
+      streamCacheSize = 0;
+    }
+  }
+
   function mapItems(items) {
     var out = [];
     var seen = {};
@@ -430,6 +443,7 @@
       var item = list[i];
       if (!item || !item.id || !item.title || seen[item.id]) continue;
       seen[item.id] = true;
+      cacheStream(item.id, item.stream);
       out.push(toMultimediaItem(item));
     }
     return out;
@@ -778,9 +792,55 @@
     options.url = payload.raw;
     options.type = "movie";
     options.streams = streams;
+    options.episodes = [buildMovieEpisode(payload, fields, streams)];
     options.recommendations = recommendations;
     options.cast = buildCast(detail && detail.contributors);
     return new MultimediaItem(options);
+  }
+
+  function buildMovieEpisode(payload, fields, streams) {
+    var minutes = fields.duration;
+    var options = {
+      name: fields.title || "Movie",
+      url: payload.raw,
+      season: 1,
+      episode: 1,
+      description: fields.description || "",
+      posterUrl: fields.poster || "",
+      streams: streams
+    };
+    if (minutes) {
+      options.runtime = minutes;
+      options.duration = minutes;
+    }
+    return new Episode(options);
+  }
+
+  async function findItemById(id, title) {
+    var queries = uniqueStrings([
+      String(title || "").trim(),
+      String(title || "")
+        .replace(/\(.*?\)/g, " ")
+        .replace(/[:|\-\u2013,.&']/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+    ]);
+    for (var q = 0; q < queries.length; q++) {
+      var data;
+      try {
+        data = await searchApi(queries[q]);
+      } catch (_) {
+        continue;
+      }
+      var sections = asArray(data && data.sections);
+      for (var i = 0; i < sections.length; i++) {
+        var items = asArray(sections[i] && sections[i].items);
+        for (var j = 0; j < items.length; j++) {
+          if (items[j] && items[j].id === id) return items[j];
+        }
+      }
+    }
+    return null;
   }
 
   async function buildSeriesItem(payload) {
@@ -788,12 +848,24 @@
     var seasons = [];
 
     if (payload.firstVideoId) {
-      showDetail = await fetchVideoDetail(payload.firstVideoId, "episode");
-      seasons = extractSeasons(showDetail);
-    } else if (payload.id) {
+      try {
+        showDetail = await fetchVideoDetail(payload.firstVideoId, "episode");
+        seasons = extractSeasons(showDetail);
+      } catch (_) {}
+    }
+    if (!seasons.length && payload.id) {
       try {
         showDetail = await fetchVideoDetail(payload.id, "tvshow");
         seasons = extractSeasons(showDetail);
+      } catch (_) {}
+    }
+    if (!seasons.length && payload.id) {
+      try {
+        var listed = await findItemById(payload.id, payload.meta && payload.meta.title);
+        if (listed && listed.firstVideo && listed.firstVideo.id) {
+          showDetail = await fetchVideoDetail(listed.firstVideo.id, "episode");
+          seasons = extractSeasons(showDetail);
+        }
       } catch (_) {}
     }
 
@@ -824,9 +896,14 @@
       var list = lists[i];
       for (var j = 0; j < list.length; j++) {
         if (!list[j] || !list[j].id) continue;
+        cacheStream(list[j].id, list[j].stream);
         episodes.push(buildEpisode(list[j], seasonNumber, offset + j + 1, fields.poster));
       }
       counters[seasonNumber] = offset + list.length;
+    }
+
+    if (!episodes.length) {
+      throw new Error("MX Player returned no episodes for this show.");
     }
 
     var recommendations = [];
@@ -845,12 +922,22 @@
   async function buildDetails(payload) {
     if (payload.id) {
       if (!isSeriesType(payload.apiType) && !payload.firstVideoId) {
-        var detail = await fetchVideoDetail(payload.id, payload.apiType);
-        if (!isSeriesType(detail.type)) {
-          return buildMovieItem(payload, detail, toStreamResults(extractStreamLinks(detail.stream)));
+        try {
+          var detail = await fetchVideoDetail(payload.id, payload.apiType);
+          if (!isSeriesType(detail.type)) {
+            return buildMovieItem(
+              payload,
+              detail,
+              toStreamResults(extractStreamLinks(detail.stream || streamCache[payload.id]))
+            );
+          }
+          payload.apiType = detail.type;
+          if (detail.firstVideo && detail.firstVideo.id) payload.firstVideoId = detail.firstVideo.id;
+        } catch (e) {
+          var saved = legacyLinks(payload);
+          if (!saved.length) throw e;
+          return buildMovieItem(payload, null, toStreamResults(saved));
         }
-        payload.apiType = detail.type;
-        if (detail.firstVideo && detail.firstVideo.id) payload.firstVideoId = detail.firstVideo.id;
       }
       return buildSeriesItem(payload);
     }
@@ -871,8 +958,14 @@
     }
 
     if (id) {
-      var detail = await fetchVideoDetail(id, apiType);
-      links = links.concat(extractStreamLinks(detail.stream));
+      var stream = streamCache[id];
+      try {
+        var detail = await fetchVideoDetail(id, apiType);
+        stream = detail.stream || stream;
+      } catch (e) {
+        if (!stream) throw e;
+      }
+      links = links.concat(extractStreamLinks(stream));
       if (!links.length) {
         throw new Error(
           "MX Player returned no playable stream for this title. It may be region-locked or no longer available."
@@ -960,18 +1053,31 @@
    * @param {string} query
    * @param {(res: { success: boolean, data?: any, errorCode?: string, message?: string }) => void} cb
    */
-  async function search(query, cb) {
+  async function searchApi(query) {
+    return requestJson(apiUrl("/search/resultv2", { query: query }), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+  }
+
+  /**
+   * Searches for media items.
+   * @param {string} query
+   * @param {(res: { success: boolean, data?: any, errorCode?: string, message?: string }) => void} cb
+   */
+  async function search(query, page, cb) {
+    if (typeof page === "function") {
+      cb = page;
+      page = 1;
+    }
     var result;
     try {
       var cleanQuery = String(query == null ? "" : query).trim();
       if (!cleanQuery) {
         result = { success: true, data: [] };
       } else {
-        var data = await requestJson(apiUrl("/search/resultv2", { query: cleanQuery }), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}"
-        });
+        var data = await searchApi(cleanQuery);
 
         var raw = [];
         var sections = asArray(data && data.sections);
