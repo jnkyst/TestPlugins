@@ -3,8 +3,15 @@
   "name": "MPlayer",
   "version": 3,
   "baseUrl": "https://www.primevideo.com/collection/streamfree",
-  "description": "Watch movies and series from M Player",
-  "authors": ["Jnkyst"],
-  "languages": ["hi", "en", "te"],
-  "categories": ["Movies", "Series"]
+  "description": "Bollywood, Hollywood and Hindi Dubbed Movies & Web Series",
+  "authors": [
+    "Jnkyst"
+  ],
+  "languages": [
+    "hi"
+  ],
+  "categories": [
+    "Movie",  "TvSeries"
+  ]
 }
+
