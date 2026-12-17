@@ -37,6 +37,10 @@
     }
   ];
 
+  var INDIAN_LANGUAGES = [
+    "hi", "te", "ta", "ml", "kn", "bn", "mr", "pa", "gu", "or", "as", "ur", "bho", "raj", "kok", "mni", "doi", "sat", "ks", "sd", "sa", "ne"
+  ];
+
   var manifestData = typeof manifest !== "undefined" && manifest ? manifest : {};
   var CONTENT_LANGUAGES = resolveContentLanguages(manifestData.languages);
 
@@ -137,8 +141,17 @@
   function resolveContentLanguages(languages) {
     var codes = asArray(languages).filter(function (code) {
       return typeof code === "string" && /^[a-z]{2,3}$/i.test(code);
+    }).map(function (code) {
+      return code.toLowerCase();
     });
-    return codes.length ? codes.join(",").toLowerCase() : "hi,en";
+    var indian = [];
+    var others = [];
+    for (var i = 0; i < codes.length; i++) {
+      if (INDIAN_LANGUAGES.indexOf(codes[i]) !== -1) indian.push(codes[i]);
+      else others.push(codes[i]);
+    }
+    var ordered = uniqueStrings(indian.concat(others));
+    return ordered.length ? ordered.join(",") : "hi,te,en";
   }
 
   function yearOf(dateStr) {
@@ -1007,15 +1020,23 @@
     try {
       var settled = await Promise.all(HOME_SECTIONS.map(function (section) {
         return fetchSectionItems(section).then(function (items) {
-          return { name: section.name, items: items };
-        }, function () {
-          return { name: section.name, items: [] };
+          return { name: section.name, items: items, error: "" };
+        }, function (e) {
+          return { name: section.name, items: [], error: toErrorMessage(e) };
         });
       }));
 
       var data = {};
+      var firstError = "";
       for (var i = 0; i < settled.length; i++) {
-        if (settled[i].items.length) data[settled[i].name] = settled[i].items;
+        if (settled[i].items.length) {
+          data[settled[i].name] = settled[i].items;
+        } else if (!firstError) {
+          firstError = settled[i].error;
+        }
+      }
+      if (!Object.keys(data).length) {
+        throw new Error(firstError || "The MX Player API returned no content.");
       }
 
       result = { success: true, data: data };
@@ -1027,17 +1048,22 @@
   }
 
   async function fetchSectionItems(section) {
-    var items = [];
+    var firstError = null;
     try {
       var data = await requestJson(apiUrl("/list/" + section.sectionId));
-      items = mapItems(data && data.items);
-    } catch (_) {}
-    if (!items.length) {
-      try {
-        items = await findSectionItems(section);
-      } catch (_) {}
+      var items = mapItems(data && data.items);
+      if (items.length) return items;
+    } catch (e) {
+      firstError = e;
     }
-    return items;
+    try {
+      var found = await findSectionItems(section);
+      if (found.length) return found;
+    } catch (e) {
+      if (!firstError) firstError = e;
+    }
+    if (firstError) throw firstError;
+    return [];
   }
 
   async function findSectionItems(section) {
