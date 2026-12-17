@@ -10,35 +10,13 @@
   var MAX_SEASONS = 20;
   var MAX_PAGES = 20;
 
-  var HOME_SECTIONS = [
-    {
-      name: "Recently added: Watch for Free",
-      sectionId: "ffd4a7663b952dcd7b203796721163e0",
-      tabId: "87c3ddc974dcf12294e9412bec44b097",
-      sectionName: "Recently Added"
-    },
-    {
-      name: "Top 10: Watch for Free",
-      sectionId: "8f0e63768da35e380ff82742186ca915",
-      tabId: "08f8fce450d1ecf00efa820f611cf57b",
-      sectionName: "Top 10"
-    },
-    {
-      name: "Trending in VDesi: Watch for Free",
-      sectionId: "08e5f8bc314c71dc9df1c5aab7b998a3",
-      tabId: "2314f9c343fc26de17fe0541e83a49df",
-      sectionName: "Trending Vdesi on MX"
-    },
-    {
-      name: "Trending Movies: Watch for Free",
-      sectionId: "466d1ea9ca5e047cdab7234cc1a40366",
-      tabId: "08f8fce450d1ecf00efa820f611cf57b",
-      sectionName: "Trending Movies"
-    }
-  ];
-
-  var INDIAN_LANGUAGES = [
-    "hi", "te", "ta", "ml", "kn", "bn", "mr", "pa", "gu", "or", "as", "ur", "bho", "raj", "kok", "mni", "doi", "sat", "ks", "sd", "sa", "ne"
+  var HOME_TAB_ID = "87c3ddc974dcf12294e9412bec44b097";
+  var HOME_ROWS = [
+    { name: "Crime Shows", params: { type: 2, genreFilterIds: "b413dff55bdad743c577a8bea3b65044" } },
+    { name: "Drama Shows", params: { type: 2, genreFilterIds: "48efa872f6f17facebf6149dfc536ee1" } },
+    { name: "Thriller Shows", params: { type: 2, genreFilterIds: "2dd5daf25be5619543524f360c73c3d8" } },
+    { name: "Hindi Movies", params: { type: 1, browseLangFilterIds: "hi" } },
+    { name: "Telugu Movies", params: { type: 1, browseLangFilterIds: "te" } }
   ];
 
   var manifestData = typeof manifest !== "undefined" && manifest ? manifest : {};
@@ -141,17 +119,8 @@
   function resolveContentLanguages(languages) {
     var codes = asArray(languages).filter(function (code) {
       return typeof code === "string" && /^[a-z]{2,3}$/i.test(code);
-    }).map(function (code) {
-      return code.toLowerCase();
     });
-    var indian = [];
-    var others = [];
-    for (var i = 0; i < codes.length; i++) {
-      if (INDIAN_LANGUAGES.indexOf(codes[i]) !== -1) indian.push(codes[i]);
-      else others.push(codes[i]);
-    }
-    var ordered = uniqueStrings(indian.concat(others));
-    return ordered.length ? ordered.join(",") : "hi,te,en";
+    return codes.length ? codes.join(",").toLowerCase() : "hi,en";
   }
 
   function yearOf(dateStr) {
@@ -1018,25 +987,37 @@
   async function getHome(cb) {
     var result;
     try {
-      var settled = await Promise.all(HOME_SECTIONS.map(function (section) {
-        return fetchSectionItems(section).then(function (items) {
-          return { name: section.name, items: items, error: "" };
-        }, function (e) {
-          return { name: section.name, items: [], error: toErrorMessage(e) };
+      var jobs = [fetchHomeTabRows()].concat(HOME_ROWS.map(fetchBrowseRow));
+      var settled = await Promise.all(jobs.map(function (job) {
+        return job.then(function (rows) {
+          return rows;
+        }, function () {
+          return [];
         });
       }));
 
-      var data = {};
-      var firstError = "";
+      var rows = [];
+      var seen = {};
       for (var i = 0; i < settled.length; i++) {
-        if (settled[i].items.length) {
-          data[settled[i].name] = settled[i].items;
-        } else if (!firstError) {
-          firstError = settled[i].error;
+        for (var j = 0; j < settled[i].length; j++) {
+          var row = settled[i][j];
+          var items = [];
+          for (var k = 0; k < row.items.length; k++) {
+            var key = row.items[k].id || row.items[k].url;
+            if (!key || seen[key]) continue;
+            seen[key] = true;
+            items.push(row.items[k]);
+          }
+          if (items.length) rows.push({ name: row.name, items: items });
         }
       }
-      if (!Object.keys(data).length) {
-        throw new Error(firstError || "The MX Player API returned no content.");
+
+      var data = {};
+      for (var r = 0; r < rows.length; r++) {
+        if (rows[r].name === "Trending") data.Trending = rows[r].items;
+      }
+      for (var s = 0; s < rows.length; s++) {
+        if (rows[s].name !== "Trending") data[rows[s].name] = rows[s].items;
       }
 
       result = { success: true, data: data };
@@ -1047,46 +1028,26 @@
     return result;
   }
 
-  async function fetchSectionItems(section) {
-    var firstError = null;
-    try {
-      var data = await requestJson(apiUrl("/list/" + section.sectionId));
-      var items = mapItems(data && data.items);
-      if (items.length) return items;
-    } catch (e) {
-      firstError = e;
+  async function fetchHomeTabRows() {
+    var data = await requestJson(apiUrl("/home/tab/" + HOME_TAB_ID, { pageSize: 20 }));
+    var body = data && data.data && typeof data.data === "object" ? data.data : data;
+    var sections = asArray(body && body.sections);
+    var rows = [];
+    for (var i = 0; i < sections.length; i++) {
+      var section = sections[i];
+      var name = String((section && section.name) || "").trim();
+      var items = mapItems(section && section.items);
+      if (!name || !items.length) continue;
+      rows.push({ name: /^trend/i.test(name) ? "Trending" : name, items: items });
     }
-    try {
-      var found = await findSectionItems(section);
-      if (found.length) return found;
-    } catch (e) {
-      if (!firstError) firstError = e;
-    }
-    if (firstError) throw firstError;
-    return [];
+    return rows;
   }
 
-  async function findSectionItems(section) {
-    var wanted = String(section.sectionName || "").toLowerCase();
-    var next = null;
-    var pages = 0;
-    var pageSize = 20;
-
-    while (pages < 10) {
-      pages++;
-      var data = await requestJson(apiUrl("/home/tab/" + section.tabId, addQuery({ pageSize: pageSize }, next)));
-      var body = data && data.data && typeof data.data === "object" ? data.data : data;
-      var sections = asArray(body && body.sections);
-      for (var i = 0; i < sections.length; i++) {
-        if (String((sections[i] && sections[i].name) || "").toLowerCase() === wanted) {
-          return mapItems(sections[i].items);
-        }
-      }
-      next = isNonEmptyString(body && body.next) ? body.next : null;
-      if (!next || !sections.length) break;
-      pageSize = 4;
-    }
-    return [];
+  async function fetchBrowseRow(row) {
+    var params = Object.assign({ pageNum: 1, pageSize: 20, isCustomized: "true" }, row.params);
+    var data = await requestJson(apiUrl("/detail/browseItem", params));
+    var items = mapItems(data && data.items);
+    return items.length ? [{ name: row.name, items: items }] : [];
   }
 
   /**
