@@ -78,13 +78,35 @@
     // transport that actually exists. Never call fetch() directly anywhere else.
 
     function normaliseResponse(res) {
-        if (res === null || res === undefined) return { status: 0, body: '' };
+        if (res === null || res === undefined) return { status: 0, body: '', headers: {} };
         var status = res.status || res.statusCode || 0;
         var body = res.body !== undefined ? res.body : (res.data !== undefined ? res.data : '');
         if (typeof body !== 'string') {
             try { body = JSON.stringify(body); } catch (e) { body = String(body); }
         }
-        return { status: status, body: body };
+        return { status: status, body: body, headers: (res && res.headers) || {} };
+    }
+
+    /** one response header, whatever shape the host's header bag has (object, Map, list) */
+    function headerOf(res, name) {
+        var h = res && res.headers;
+        if (!h) return '';
+        var want = String(name).toLowerCase();
+        try {
+            if (typeof h.get === 'function') { var v = h.get(name); if (v) return String(v); }
+            if (Array.isArray(h)) {
+                for (var i = 0; i < h.length; i++) {
+                    if (h[i] && String(h[i][0]).toLowerCase() === want) return String(h[i][1]);
+                }
+                return '';
+            }
+            for (var k in h) {
+                if (Object.prototype.hasOwnProperty.call(h, k) && String(k).toLowerCase() === want) {
+                    return Array.isArray(h[k]) ? String(h[k][0]) : String(h[k]);
+                }
+            }
+        } catch (e) { /* a header bag we cannot read: treat as absent */ }
+        return '';
     }
 
     async function requestGet(url, hdrs) {
@@ -932,6 +954,231 @@
         }
     }
 
+    // ------------------------------------------------------- real playback (§11)
+    //
+    // The HTML never carries a file link. Pressing Play makes the page POST to
+    // /wp-json/cf/v1/pl/<key>; without a Cloudflare Turnstile token that endpoint
+    // answers 401 {"need":"ts"}, with one it returns {state:"ready", url:"https://
+    // hub.vidzer.me/player/<ticket>"} (or streambox.one/e/<id>) — a WEB PLAYER page,
+    // which is why handing those addresses to SkyStream showed "Not a video /
+    // Unplayable" for every row.
+    //
+    // SkyStream hands plugins the token: solveCaptcha(siteKey, url) runs the
+    // challenge in the app's own hidden page (asking the person only when Cloudflare
+    // demands a click). With the token we get the player address, read the real
+    // media URL out of that page, and check it with a ranged GET before offering it.
+    // Nothing here runs in `skystream test` — a headless CLI has no solveCaptcha —
+    // so the CLI keeps seeing the fallback list from §10.
+
+    var TS_TTL = 2.5 * 60 * 60 * 1000;    // the site's own window: one check per 2.5–3 h
+    var tsTokens = {};                    // site key -> { token, until }
+    var playCache = new Map();            // "page|ep" -> { at, streams }
+    var PLAY_TTL = 20 * 60 * 1000;        // a ticket is short-lived; ask again after 20 min
+
+    function findPlayKey(html) {
+        var m = /cf\\?\/v1\\?\/pl\\?\/([A-Za-z0-9_\-]{16,})/.exec(html || '');
+        return m ? m[1] : '';
+    }
+
+    function findTsKey(html) {
+        var m = /TS_SITE_KEY\s*=\s*["'](0x4[0-9A-Za-z_\-]+)["']/.exec(html || '')
+            || /data-sitekey=["'](0x4[0-9A-Za-z_\-]+)["']/.exec(html || '')
+            || /sitekey\s*:\s*["'](0x4[0-9A-Za-z_\-]+)["']/.exec(html || '');
+        return m ? m[1] : '';
+    }
+
+    /** the post's own episode table: {type:"movie",sources:"m"} or {seasons:[{season_name,episodes:[{ep_num,sources}]}]} */
+    function pageDataset(html) {
+        var i = String(html || '').indexOf('const dataset');
+        if (i < 0) return null;
+        var s = html.slice(i), a = s.indexOf('{');
+        if (a < 0) return null;
+        var depth = 0, inStr = false, esc = false;
+        for (var k = a; k < s.length; k++) {
+            var c = s.charAt(k);
+            if (inStr) {
+                if (esc) esc = false;
+                else if (c === '\\') esc = true;
+                else if (c === '"') inStr = false;
+                continue;
+            }
+            if (c === '"') { inStr = true; continue; }
+            if (c === '{') depth++;
+            else if (c === '}' && --depth === 0) {
+                try { return JSON.parse(s.slice(a, k + 1)); } catch (e) { return null; }
+            }
+        }
+        return null;
+    }
+
+    function seasonNumber(name) {
+        var m = /(\d+)/.exec(String(name || ''));
+        return m ? parseInt(m[1], 10) : 0;
+    }
+
+    /** "m" for a movie, else the site's own "e<seasonIndex>_<episodeIndex>" for this ?cfep= id */
+    function playEp(html, epId) {
+        var ds = pageDataset(html);
+        if (!ds) return '';
+        if (ds.type === 'movie') return ds.sources || 'm';
+        var m = /s(\d+)e(\d+)/i.exec(epId || '');
+        if (!m) return '';
+        var wantSeason = parseInt(m[1], 10), wantEp = parseInt(m[2], 10);
+        var seasons = ds.seasons || [];
+        for (var i = 0; i < seasons.length; i++) {
+            if (seasonNumber(seasons[i].season_name) !== wantSeason) continue;
+            var eps = seasons[i].episodes || [];
+            for (var j = 0; j < eps.length; j++) {
+                if (parseInt(eps[j].ep_num, 10) === wantEp) return eps[j].sources || '';
+            }
+        }
+        return '';
+    }
+
+    async function captchaToken(siteKey, pageUrl) {
+        if (!siteKey || typeof solveCaptcha !== 'function') return '';
+        var hit = tsTokens[siteKey];
+        if (hit && Date.now() < hit.until) return hit.token;
+        var token;
+        try { token = await solveCaptcha(siteKey, pageUrl); } catch (e) { return ''; }
+        if (!token || typeof token !== 'string') return '';
+        tsTokens[siteKey] = { token: token, until: Date.now() + TS_TTL };
+        return token;
+    }
+
+    async function playApiCall(api, ep, ts) {
+        var body = 'op=play&ep=' + encodeURIComponent(ep) + (ts ? '&ts=' + encodeURIComponent(ts) : '');
+        var res = await requestPost(api, {
+            'User-Agent': UA,
+            'Accept': 'application/json, text/plain, */*',
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Origin': site(),
+            'Referer': site() + '/'
+        }, body);
+        return { status: res.status, json: parseJson(res.body) };
+    }
+
+    function unescapeUrl(u) {
+        return String(u || '')
+            .replace(/\\u0026/gi, '&').replace(/\\u003d/gi, '=').replace(/\\u002f/gi, '/')
+            .replace(/\\\//g, '/').replace(/&amp;/g, '&').replace(/\\/g, '');
+    }
+
+    var MEDIA_RE = /(\/\/[^\s"'<>\\)]+?\.(?:m3u8|mp4|mkv|m4v|webm|mpd)(?:\?[^\s"'<>\\)]*)?)/i;
+
+    /** the media URL inside a player page (named field first, then any *.m3u8 / *.mp4) */
+    function pickMedia(text) {
+        var t = unescapeUrl(text);
+        if (!t) return '';
+        var named = /(?:file|src|source|url|hls|link|playlist)\s*[:=]\s*["']([^"']+)["']/gi, m;
+        while ((m = named.exec(t))) {
+            var v = unescapeUrl(m[1]);
+            if (/\.(m3u8|mp4|mkv|m4v|webm|mpd)(\?|$)/i.test(v)) {
+                return v.indexOf('//') === 0 ? 'https:' + v : v;
+            }
+        }
+        var any = MEDIA_RE.exec(t);
+        if (any) return any[1].indexOf('//') === 0 ? 'https:' + any[1] : any[1];
+        return '';
+    }
+
+    /** does this address really answer like a video? returns the header set that worked, else null */
+    async function probeMedia(url, referer) {
+        var tries = [
+            { 'User-Agent': UA, 'Accept': '*/*', 'Referer': referer || (site() + '/'), 'Range': 'bytes=0-1023' },
+            { 'User-Agent': UA, 'Accept': '*/*', 'Range': 'bytes=0-1023' },
+            { 'User-Agent': UA, 'Accept': '*/*' }
+        ];
+        for (var i = 0; i < tries.length; i++) {
+            var res = null;
+            try { res = await requestGet(url, tries[i]); } catch (e) { res = null; }
+            if (!res || !res.status || res.status >= 400) continue;
+            var type = headerOf(res, 'content-type').toLowerCase();
+            var head = String(res.body || '').slice(0, 64);
+            var mediaish = /mpegurl|video\/|octet-stream|mp2t|dash\+xml/.test(type)
+                || /^#EXTM3U/.test(head)                                  // a playlist speaks for itself
+                || /^\s*#EXT/.test(head)
+                || head.charCodeAt(0) === 0                               // binary, not text
+                || (!type && /\.(m3u8|mp4|mkv|m4v|webm|mpd)(\?|$)/i.test(url));  // bridge gave no headers
+            if (mediaish) {
+                var hdrs = { 'User-Agent': UA, 'Accept': '*/*' };
+                if (tries[i].Referer) hdrs.Referer = tries[i].Referer;
+                return hdrs;
+            }
+        }
+        return null;
+    }
+
+    /** read the media URL out of a hub.vidzer.me / streambox.one player page */
+    async function mediaFromPlayer(playerUrl, referer, depth) {
+        depth = depth || 0;
+        var page;
+        try { page = await fetchText(playerUrl, referer); } catch (e) { return ''; }
+        if (/^\s*#EXTM3U/.test(page)) return playerUrl;       // the address IS the playlist
+        var media = pickMedia(page);
+        if (media && media !== playerUrl) return media;
+        if (depth < 1) {                                      // one embedded player deep
+            var ifr = /<iframe[^>]+src=["']([^"']+)["']/i.exec(page);
+            if (ifr) {
+                var next = abs(decode(ifr[1]));
+                if (next && next !== playerUrl) return mediaFromPlayer(next, playerUrl, depth + 1);
+            }
+        }
+        return '';
+    }
+
+    /**
+     * Resolves one episode/movie to a real, checked media URL — or null when the app
+     * cannot pass the site's check (no solveCaptcha, a failed challenge, an upload
+     * still being prepared …), in which case the caller falls back to §10.
+     */
+    async function playerStreams(pageUrl, html, epId) {
+        var key = findPlayKey(html);
+        if (!key) return null;
+        var ep = playEp(html, epId);
+        if (!ep) return null;
+
+        var cacheKey = pageUrl + '|' + ep;
+        var hit = playCache.get(cacheKey);
+        if (hit && Date.now() - hit.at < PLAY_TTL) return hit.streams;
+
+        var api = site() + '/wp-json/cf/v1/pl/' + key;
+        var siteKey = findTsKey(html);
+
+        var token = await captchaToken(siteKey, pageUrl);
+        if (!token) return null;
+        var out = await playApiCall(api, ep, token);
+        if (out.json && out.json.need === 'ts') {             // stale token: one fresh check
+            delete tsTokens[siteKey];
+            token = await captchaToken(siteKey, pageUrl);
+            if (!token) return null;
+            out = await playApiCall(api, ep, token);
+        }
+        var state = out.json || {};
+        if (state.state !== 'ready' || !state.url) return null;   // "uploading", "limited", "unavailable" …
+
+        var playerUrl = unescapeUrl(state.url);
+        var mediaUrl = /\.(m3u8|mp4|mkv|m4v|webm|mpd)(\?|$)/i.test(playerUrl)
+            ? playerUrl
+            : await mediaFromPlayer(playerUrl, pageUrl, 0);
+        if (!mediaUrl) return null;
+
+        var hdrs = await probeMedia(mediaUrl, playerUrl);
+        if (!hdrs) return null;                               // a page, not a video: never offer it
+
+        var player = /streambox\.one/i.test(playerUrl) ? 'StreamBox'
+            : (/vidzer\.me/i.test(playerUrl) ? 'CineFreak Player' : 'CineFreak');
+        var streams = [new StreamResult({
+            url: mediaUrl,
+            source: player,
+            headers: hdrs
+        })];
+        if (playCache.size > 20) playCache.clear();
+        playCache.set(cacheKey, { at: Date.now(), streams: streams });
+        return streams;
+    }
+
     // ------------------------------------------------------------------ loadStreams
 
     async function loadStreams(url, cb) {
@@ -941,26 +1188,33 @@
             var id = episodeIdFromUrl(url);
             var links = [];
 
-            var eps = id ? parseEpisodes(html, pageUrl) : [];
+            var eps = parseEpisodes(html, pageUrl);
 
             if (id) {
                 var ep = eps.filter(function (e) { return e.id === id; })[0];
                 if (ep) links = ep.streams;
-            } else {
+            } else if (eps.length) {
                 // loadStreams was called on the show page itself (no "?cfep=…"):
                 // hand back the first episode rather than a pile of unlabelled links
-                eps = eps.length ? eps : parseEpisodes(html, pageUrl);
-                if (eps.length) links = eps[0].streams;
+                id = eps[0].id;             // the site's player needs an episode too
+                links = eps[0].streams;
             }
 
+            // 1. the site's real player: a checked media URL (needs solveCaptcha, app only)
+            var played = null;
+            try { played = await playerStreams(pageUrl, html, id); } catch (e) { played = null; }
+            if (played && played.length) {
+                cb({ success: true, data: played });
+                return;
+            }
+
+            // 2. no token / channel still uploading: the page's own web links (§10)
             if (!links.length) {
                 var movie = movieLinks(html);
                 if (movie.length) links = movie;
             }
 
             if (!links.length) {
-                // last resort: send the user to the page itself (its own player handles
-                // the Cloudflare check that a plugin sandbox cannot pass)
                 links = [{ url: pageUrl, label: 'Open on CineFreak', kind: 'page' }];
             }
 
