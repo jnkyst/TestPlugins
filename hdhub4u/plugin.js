@@ -2,14 +2,20 @@
 * SkyStream HDHub4u provider
 * Use only media you are authorized to access.
 *
-* ── ONE SETTING: manifest.baseUrl ──────────────────────────────
-* plugin.json keeps baseUrl = https://hdhub4u.kz/
-* That domain is HDHub4u's entry point. When it serves the real
-* site the plugin uses it directly; when it only serves the
-* promo/landing page (as it does today) the plugin asks HDHub4u's
-* own mirror service which mirror is live and uses that origin for
-* every request. Nothing else has to be edited when the mirror
-* moves again – see resolveOrigin().
+* ── WHERE THE LIVE DOMAIN COMES FROM ─────────────────────────
+* HDHub4u moves often. The plugin never relies on one domain:
+*
+*   1. phisher98/Utils -> domains.json  ({"HDHUB4u": "https://..."})
+*      is read first; that file is updated whenever the site moves.
+*      The value is checked on the real site before it is used.
+*   2. HDHub4u's own mirror service is asked in parallel and used
+*      when the repo is stale, unreachable or names a dead host.
+*   3. manifest.baseUrl is the last resort.
+*
+* A host that stops answering is remembered and skipped on the next
+* resolve, so a dead domain from any of the three is moved past
+* instead of picked again. Nothing has to be edited when the site
+* moves again.
 *
 * ── HOME SCREEN LAYOUT ────────────────────────────────────────
 *   Latest Release            ->  /
@@ -121,6 +127,18 @@ var HOME_LAYOUT = {
 
 // How long a resolved mirror is trusted before asking again.
 var ORIGIN_TTL_MS = 10 * 60 * 1000;
+
+// phisher98/Utils keeps the live domain of HDHub4u (and other sites)
+// in one JSON file that is updated whenever the site moves:
+//   { "HDHUB4u": "https://new18.hdhub4u.cl", ... }
+// It is the first place the origin is looked for, so a new mirror no
+// longer waits for the site's own service to catch up. The second url
+// is the same file served by a CDN, for when raw.githubusercontent is
+// blocked.
+var DOMAIN_SOURCES = [
+  'https://raw.githubusercontent.com/phisher98/Utils/main/domains.json',
+  'https://cdn.jsdelivr.net/gh/phisher98/Utils@main/domains.json'
+];
 
 // HDHub4u's mirror service. The site's own landing page asks these
 // endpoints and gets { h: <host>, c: <full site url> } back, both
@@ -549,6 +567,83 @@ if (looksLikeListing(home)) return 'https://' + host;
 return '';
 }
 
+// The HDHub4u entry of the domain repo. The value has to name
+// hdhub4u itself: the same file also lists "4khdhub", which is a
+// different site.
+function hdhubDomainFromRepoText(body) {
+var data;
+
+try {
+data = JSON.parse(String(body || ''));
+} catch (error) {
+return '';
+}
+
+if (!data || typeof data !== 'object') return '';
+if (data.content) return ''; // the api.github.com wrapper, not the file
+
+var keys = Object.keys(data);
+var fallback = '';
+
+for (var i = 0; i < keys.length; i++) {
+var value = String(data[keys[i]] || '').trim();
+
+if (!/^https?:\/\//i.test(value)) continue;
+
+var host = originHost(value);
+
+// "4khdhub.lol" and the like are other sites.
+if (!/hdhub4u/i.test(host)) continue;
+
+var url = value.replace(/\/+$/, '');
+
+// The key named exactly HDHUB4u wins over any other entry.
+if (/^hdhub4u/i.test(keys[i].replace(/[^A-Za-z0-9]/g, ''))) return url;
+
+if (!fallback) fallback = url;
+}
+
+return fallback;
+}
+
+async function resolveFromDomainRepo() {
+for (var i = 0; i < DOMAIN_SOURCES.length; i++) {
+try {
+var body = await fetchUrl(
+DOMAIN_SOURCES[i],
+{ 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' },
+TIMEOUT.mirror
+);
+var found = hdhubDomainFromRepoText(body);
+
+if (found) {
+log('domain repo says ' + originHost(found));
+
+return found;
+}
+
+log('domain repo ' + i + ' has no HDHUB4u entry (' +
+String(body || '').length + 'B)');
+} catch (error) {
+log('domain repo ' + i + ' failed: ' + String(error.message || error));
+}
+}
+
+return '';
+}
+
+// A domain from a list can already be dead, so it is checked on the
+// real site before it is trusted.
+async function originServesSite(url) {
+try {
+var html = await fetchUrl(url + '/', { 'User-Agent': 'Mozilla/5.0' }, TIMEOUT.mirror);
+
+return looksLikeListing(html);
+} catch (error) {
+return false;
+}
+}
+
 function resolveFromMirrorService() {
 var stamp = String(Math.floor(Date.now() / 3600000));
 
@@ -578,7 +673,22 @@ resolve('');
 });
 }
 
+// A host that stopped answering is not tried again for a while, so a
+// forced re-resolve moves on to the next candidate instead of picking
+// the same dead domain.
+var deadOrigins = {};
+
 async function ensureOrigin(force) {
+if (force && siteOrigin) {
+deadOrigins[originHost(siteOrigin)] = Date.now();
+
+var hosts = Object.keys(deadOrigins);
+
+hosts.forEach(function (host) {
+if (Date.now() - deadOrigins[host] > ORIGIN_TTL_MS) delete deadOrigins[host];
+});
+}
+
 if (!force && siteOrigin && Date.now() - originAt < ORIGIN_TTL_MS) {
 return siteOrigin;
 }
@@ -586,27 +696,62 @@ return siteOrigin;
 if (originPending) return originPending;
 
 originPending = (async function () {
-// 1. HDHub4u's mirror service answers in a few hundred
-//    milliseconds, so it is asked first. Testing baseUrl first used
-//    to leave a doomed request to the landing page open – on some
-//    networks that request never finishes and the whole plugin call
-//    appears to hang after the result is printed.
-var resolved = '';
+// Both lists are asked at once: the domain repo is the one that is
+// kept current, the site's mirror service is the fallback.
+var repo = resolveFromDomainRepo().then(null, function (error) {
+log('domain repo failed: ' + String(error.message || error));
 
-try {
-resolved = await resolveFromMirrorService();
-} catch (error) {
+return '';
+});
+var service = resolveFromMirrorService().then(null, function (error) {
 log('mirror lookup failed: ' + String(error.message || error));
+
+return '';
+});
+
+function usable(url) {
+return !!url && !deadOrigins[originHost(url)];
 }
 
-if (resolved) {
-siteOrigin = resolved;
+// 1. The domain repo.
+var fromRepo = await repo;
+
+if (usable(fromRepo)) {
+if (await originServesSite(fromRepo)) {
+siteOrigin = fromRepo;
 originAt = Date.now();
 log('origin = ' + siteOrigin);
 return siteOrigin;
 }
 
-// 2. Mirror service unavailable: does baseUrl itself serve the site?
+log('domain repo value is not serving the site: ' + originHost(fromRepo));
+} else if (fromRepo) {
+log('domain repo value skipped, it failed before: ' + originHost(fromRepo));
+}
+
+// 2. HDHub4u's own mirror service.
+var fromService = await service;
+
+if (usable(fromService)) {
+siteOrigin = fromService;
+originAt = Date.now();
+log('origin = ' + siteOrigin);
+return siteOrigin;
+}
+
+// 3. Both lists named a host that failed before. A host given by the
+//    repo or by the site's own service is still a better guess than
+//    the manifest, so it is used rather than dropped.
+var known = fromService || fromRepo;
+
+if (known) {
+siteOrigin = known;
+originAt = Date.now();
+log('origin = ' + siteOrigin + ' (retried)');
+return siteOrigin;
+}
+
+// 4. Both lists failed: does baseUrl itself serve the site?
 try {
 var home = await fetchUrl(base() + '/', null, TIMEOUT.mirror);
 
@@ -622,7 +767,7 @@ log('baseUrl ' + originHost(base()) + ' is a landing page');
 log('baseUrl check failed: ' + String(error.message || error));
 }
 
-// 3. Give up gracefully and keep using baseUrl.
+// 5. Give up gracefully and keep using baseUrl.
 siteOrigin = base();
 originAt = Date.now();
 log('no live mirror found, falling back to ' + siteOrigin);
@@ -1045,6 +1190,72 @@ year: yearOf(rawTitle)
 });
 }
 
+// A pasted HDHub4u link (or /path/ or slug) is not a search term: the
+// Typesense proxy would return nothing for it. Anything that clearly
+// points at one post is opened directly instead.
+function postLinkFromQuery(term) {
+var value = String(term || '').trim();
+
+if (!value) return '';
+
+// Tracking parameters and fragments never belong to a post address.
+value = value.replace(/[?#][\s\S]*$/, '');
+
+if (/^https?:\/\//i.test(value)) {
+// A link on any HDHub4u mirror is moved onto the live host.
+if (!isSiteUrl(value)) return '';
+} else if (value.charAt(0) === '/') {
+if (value.length < 4) return '';
+} else if (value.indexOf(' ') !== -1 ||
+value.indexOf('.') !== -1 ||
+!/(?:season|episode|series|web-?dl|web-?rip|hindi|dual|audio|\d{3,4}p|hdrip|bluray|\bs\d{1,2}\b)/i.test(value)) {
+// A plain title ("dark season 1") still goes to the search box.
+return '';
+}
+
+var link = origin() + sitePath(value);
+
+if (!isPostPage(link)) return '';
+
+// Canonical form: WordPress posts are served at /slug/.
+if (link.indexOf('?') === -1 && !/\/[^\/]*\.[a-z0-9]+\/?$/i.test(sitePath(link)) &&
+link.slice(-1) !== '/') {
+link += '/';
+}
+
+return link;
+}
+
+// Build the single listing entry for a post address, from the page itself.
+async function searchFromPostLink(link) {
+var html = await get(link);
+
+var rawTitle = cleanTitle(
+(html.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/i) || [])[0] ||
+meta(html, 'og:title') ||
+meta(html, 'twitter:title')
+);
+
+if (!rawTitle) return null;
+
+var imageTag =
+(html.match(/<meta\b(?=[^>]*\bitemprop=["']image["'])[^>]*>/i) || [])[0];
+
+var posterUrl = attr(imageTag, 'content') || meta(html, 'og:image');
+
+// Same shape the detail page returns, so the entry looks identical
+// whether it came from the search box or from a pasted link.
+return new MultimediaItem({
+title: shortTitle(rawTitle),
+url: link,
+posterUrl: tmdbSize(absolute(posterUrl), 'w500'),
+bannerUrl: tmdbSize(absolute(posterUrl), 'w1280'),
+type: kind(rawTitle, link),
+year: yearOf(rawTitle),
+description: meta(html, 'description') || meta(html, 'og:description')
+});
+}
+
 async function search(query, page, callback) {
 if (typeof page === 'function') {
 callback = page;
@@ -1061,6 +1272,23 @@ return callback({ success: true, data: [] });
 var pageNumber = Math.max(1, parseInt(page, 10) || 1);
 
 await ensureOrigin(false);
+
+var link = postLinkFromQuery(term);
+
+if (link) {
+try {
+var item = await searchFromPostLink(link);
+
+if (item) {
+log('search: opened the pasted link ' + sitePath(link));
+
+return callback({ success: true, data: [item] });
+}
+} catch (error) {
+// A dead or wrong slug is not fatal: fall through to the search box.
+log('search: link did not open (' + String((error && error.message) || error) + ')');
+}
+}
 
 var body = await fetchUrl(
 SEARCH_ENDPOINT +
@@ -1706,12 +1934,14 @@ if (packIndex[key].indexOf(file.url) < 0) packIndex[key].push(file.url);
 }
 }
 
-// No pack on the post: HUBLinks mirrors the show's episodes with their
-// HubDrive files (480P / 720P / 1080P), which is how shows that only
-// publish ad-gated links still get file streams.
+// HUBLinks mirrors the show's episodes with their HubDrive files (one
+// entry per quality, nine of them for a single episode), which is how
+// shows that only publish ad-gated links still get file streams. It is
+// read even when the post has a pack: a pack page often lists two
+// files per episode where HUBLinks has the whole ladder.
 var hubIndex = {};
 
-if (STREAM_SOURCE !== 'playdrive' && !packs.length) {
+if (STREAM_SOURCE !== 'playdrive') {
 try {
 hubIndex = await hubEpisodeFiles(title, fallbackSeason, list.length || 100);
 } catch (error) {
@@ -2113,20 +2343,66 @@ return query && list.indexOf(query) === index;
 });
 }
 
+// Every HubDrive file a HUBLinks post links. The same file is usually
+// listed twice on that page - a hubdrive.* file link and a
+// hubcloud.*/drive one ("Drive" and "Direct") - so the second door is
+// remembered as a fallback for when the first one is out of quota.
+var HUB_MIRRORS = {};
+
 function hubFilesFromPost(post) {
 var html = String((post && post.content && post.content.rendered) || '');
 var files = [];
 var re = /https:\/\/hubdrive\.[a-z]+\/file\/[A-Za-z0-9]+/gi;
 var match;
+var current = '';
 
-while ((match = re.exec(html)) !== null) {
-if (files.indexOf(match[0]) < 0) files.push(match[0]);
+// The page lists the doors of one file together, so a drive link that
+// follows a file link belongs to it.
+var anchors = html.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+
+for (var i = 0; i < anchors.length; i++) {
+var href = decode(attr((anchors[i].match(/^<a\b[^>]*>/i) || [])[0], 'href'));
+
+if (!href) continue;
+
+if (/^https?:\/\/(?:www\.)?hubdrive\.[a-z]+\/file\/[A-Za-z0-9]+/i.test(href)) {
+current = href;
+
+if (files.indexOf(href) < 0) files.push(href);
+} else if (/^https?:\/\/(?:www\.)?hubcloud\.[a-z]+\/drive\//i.test(href) && current) {
+var list = HUB_MIRRORS[current] || (HUB_MIRRORS[current] = []);
+
+if (list.indexOf(href) < 0 && list.length < 2) list.push(href);
+}
 }
 
 return {
 title: text((post && post.title && post.title.rendered) || ''),
 files: files
 };
+}
+
+// A hubdrive file that will not resolve is tried through the other
+// door HUBLinks offers for it, so an exhausted Drive quota no longer
+// costs the episode its stream.
+async function resolveFromMirrors(url, quality, depth) {
+var alternates = HUB_MIRRORS[String(url)] || [];
+
+for (var i = 0; i < alternates.length; i++) {
+try {
+var rows = await resolveStreamsChain(alternates[i], quality, depth);
+
+if (rows && rows.length) {
+log('mirror door used for ' + String(url).split('/').pop());
+
+return rows;
+}
+} catch (error) {
+reportError('mirror door failed: ' + String(error.message || error));
+}
+}
+
+return [];
 }
 
 // One HUBLinks query -> its entries ({ title, files }). Slow on their
@@ -3288,7 +3564,17 @@ var cached = streamCache[cacheKey];
 if (cached && Date.now() - cached.at < STREAM_CACHE_MS) return copyRows(cached.rows);
 }
 
-var fresh = await resolveStreamsChain(url, quality, depth);
+var fresh = [];
+
+try {
+fresh = await resolveStreamsChain(url, quality, depth);
+} catch (error) {
+fresh = await resolveFromMirrors(url, quality, depth);
+
+if (!fresh.length) throw error;
+}
+
+if (!fresh.length) fresh = await resolveFromMirrors(url, quality, depth);
 
 if (cacheable) {
 if (fresh && fresh.length) {
@@ -3630,23 +3916,37 @@ var seriesSeason = seasonOf(pageTitle, html);
 var postBlocks = episodeFileIndex(html, page, seriesSeason);
 var postKeys = Object.keys(postBlocks).sort(byEpisodeKey);
 
-seriesFirst = await resolveFirstEpisode(
-postBlocks,
-postKeys,
-'post',
-html
-);
+// 1 + 2. The post's own Drive links next to the episode and the
+// HUBLinks entry for it describe the same episode, and either one can
+// be the shorter list: a post often links two files where HUBLinks
+// carries nine. Both sets are merged and resolved once, so the episode
+// opens with every quality it has.
+var hubFirst = {};
 
-// 2. HUBLinks: one post per episode, each with that episode's
-//    HubDrive files.
-if (!seriesFirst.length) {
-var hubFirst = await hubEpisodeFiles(pageTitle, seriesSeason, 1, hubPrefetch);
+try {
+hubFirst = await hubEpisodeFiles(pageTitle, seriesSeason, 1, hubPrefetch);
+} catch (error) {
+reportError('hblinks episode lookup failed: ' + String(error.message || error));
+}
+
 var hubKeys = Object.keys(hubFirst).sort(byEpisodeKey);
+var firstKey = postKeys.length ? postKeys[0] : hubKeys[0];
+
+if (firstKey) {
+var episodeFiles = (postBlocks[firstKey] || []).concat(hubFirst[firstKey] || []);
+
+episodeFiles = episodeFiles.filter(function (file, at) {
+return episodeFiles.indexOf(file) === at;
+});
+
+var mergedBlocks = {};
+
+mergedBlocks[firstKey] = episodeFiles;
 
 seriesFirst = await resolveFirstEpisode(
-hubFirst,
-hubKeys,
-'hblinks',
+mergedBlocks,
+[firstKey],
+postKeys.length ? 'post' : 'hblinks',
 html
 );
 }
@@ -3810,10 +4110,8 @@ selected = selected.filter(function (stream) {
 return isHubDriveSource(stream.source);
 });
 
-// 480P is only kept when it is the single copy of the episode.
-if (selected.some(function (stream) { return qualityRank(stream.quality) > 480; })) {
-selected = selected.filter(function (stream) { return qualityRank(stream.quality) !== 480; });
-}
+// Every rung the post released stays: a 198 MB 480P copy is a
+// separate quality, not a replacement for the 1080P one above it.
 } else if (STREAM_SOURCE === 'playdrive') {
 // HubDrive rows are removed, whatever produced them, and a PlayDrive
 // row wins over any other player on the same post.
