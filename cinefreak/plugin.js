@@ -873,7 +873,12 @@
                 status: pageStatus(html, head.sub) || (series ? 'ongoing' : 'completed'),
                 contentRating: /class="[^"]*\bcf-age\b/i.test(html) ? '18+' : undefined,
                 isAdult: false,
-                tags: tidyTags(tags).slice(0, 10),
+                // one tag that says whether this build can pass the site's check at
+                // all — the details page is the only place a plugin can tell the user
+                // (and a screenshot of it tells whoever maintains the plugin).
+                tags: tidyTags(tags.concat([
+                    typeof solveCaptcha === 'function' ? 'Player: in-app check' : 'Player: check unavailable'
+                ])).slice(0, 10),
                 // NB: playbackPolicy is display-only in SkyStream (it prints a
                 // badge next to the rating and hides it for "none"). It does
                 // NOT gate Playback – so it is left at the default.
@@ -1083,7 +1088,20 @@
         return '';
     }
 
-    /** does this address really answer like a video? returns the header set that worked, else null */
+    /** total bytes a 206 answer reports, or 0 when the host does not tell us */
+    function sizeFrom(res) {
+        var cr = headerOf(res, 'content-range');
+        var m = cr && /\/(\d+)\s*$/.exec(cr);
+        if (m) return parseInt(m[1], 10);
+        var cl = headerOf(res, 'content-length');
+        return cl && /^\d+$/.test(cl) ? parseInt(cl, 10) : 0;
+    }
+
+    /**
+     * Does this address really answer like a video? Returns { headers, size } for the
+     * header set that worked, else null. Redirectors (cinecloud's server buttons 307
+     * to the file) are followed by the transport, so this sees the final answer.
+     */
     async function probeMedia(url, referer) {
         var tries = [
             { 'User-Agent': UA, 'Accept': '*/*', 'Referer': referer || (site() + '/'), 'Range': 'bytes=0-1023' },
@@ -1096,7 +1114,11 @@
             if (!res || !res.status || res.status >= 400) continue;
             var type = headerOf(res, 'content-type').toLowerCase();
             var head = String(res.body || '').slice(0, 64);
-            var mediaish = /mpegurl|video\/|octet-stream|mp2t|dash\+xml/.test(type)
+            // a transport that does not follow redirects hands back the 307 itself:
+            // cinecloud's server buttons are redirectors, and the player follows them
+            var redirect = res.status >= 300 && res.status < 400 && /cinecloud\.top\/f\//.test(url);
+            var mediaish = redirect
+                || /mpegurl|video\/|octet-stream|mp2t|dash\+xml/.test(type)
                 || /^#EXTM3U/.test(head)                                  // a playlist speaks for itself
                 || /^\s*#EXT/.test(head)
                 || head.charCodeAt(0) === 0                               // binary, not text
@@ -1104,7 +1126,7 @@
             if (mediaish) {
                 var hdrs = { 'User-Agent': UA, 'Accept': '*/*' };
                 if (tries[i].Referer) hdrs.Referer = tries[i].Referer;
-                return hdrs;
+                return { headers: hdrs, size: sizeFrom(res) };
             }
         }
         return null;
@@ -1126,6 +1148,129 @@
             }
         }
         return '';
+    }
+
+    // ---------------------------------------------- the file host (§12)
+    //
+    // The post's links all point at cinecloud.top/f/<token>. That page gates its
+    // buttons behind Turnstile, but the gate is on the *page*, not on the unlock
+    // call: POST /f/<token>/unlock answers {ok:true, html:"<a href=\"/f/<server>\">…"}
+    // — and with a real token it hands out the movie's own servers instead of the
+    // 60-second "Watch Online (HD).mp4" teaser it serves when nobody passed the
+    // check. A server button is a redirector: GET it and the host answers 307 with
+    // a direct video/mp4 on Cloudflare R2, ranges included. So the button URL is a
+    // playable stream in its own right — no need to dig out the final address.
+
+    var QUALITY_RE = /\b(4k|uhd|2160p?|1440p?|2k|1080p?|720p?|480p?|360p?)\b/i;
+
+    function qualityOf(label) {
+        var m = QUALITY_RE.exec(label || '');
+        if (!m) return undefined;
+        var t = m[1].toLowerCase();
+        if (t === '4k' || t === 'uhd') return 2160;
+        if (t === '2k') return 1440;
+        return parseInt(t, 10);
+    }
+
+    function bytesOf(label) {
+        var m = /\b(\d+(?:\.\d+)?)\s*(GB|MB)\b/i.exec(label || '');
+        if (!m) return 0;
+        var n = parseFloat(m[1]);
+        return Math.round(m[2].toUpperCase() === 'GB' ? n * 1024 * 1024 * 1024 : n * 1024 * 1024);
+    }
+
+    /**
+     * The file pages worth resolving: a "Watch Online" to play (the best one up to
+     * 1080p — a 19 GB 4K file is a poor default for streaming) and the best
+     * "Download" for people who want the largest file.
+     */
+    function fileCandidates(links) {
+        var best = { watch: null, watchHd: null, download: null };
+        (links || []).forEach(function (l) {
+            if (!l || !l.url || !/cinecloud\.top\/f\//i.test(l.url)) return;
+            var kind = /watch online/i.test(l.label || '') ? 'watch' : 'download';
+            var q = qualityOf(l.label) || 0;
+            var cand = { url: l.url, label: l.label || '', kind: kind, quality: q, bytes: bytesOf(l.label) };
+            if (!best[kind] || q > best[kind].quality) best[kind] = cand;
+            if (kind === 'watch' && q <= 1080 && (!best.watchHd || q > best.watchHd.quality)) best.watchHd = cand;
+        });
+        if (best.watchHd) best.watch = best.watchHd;
+        var out = [];
+        if (best.watch) out.push(best.watch);
+        if (best.download && (!best.watch || best.download.url !== best.watch.url)) out.push(best.download);
+        return out;
+    }
+
+    /** the server buttons an unlock answers with: [{url,label}] */
+    function unlockButtons(html) {
+        var out = [], re = /<a[^>]*href="(\/f\/[A-Za-z0-9_\-]+)"[^>]*>([\s\S]*?)<\/a>/gi, m;
+        while ((m = re.exec(html || ''))) {
+            out.push({ url: 'https://cinecloud.top' + m[1], label: tidy(stripTags(m[2])) });
+        }
+        return out;
+    }
+
+    /**
+     * One file page -> a checked, playable stream. The token comes from the app's
+     * solveCaptcha; without it the host only serves the teaser, so nothing is
+     * returned rather than a 60-second advert labelled "1080p".
+     */
+    async function resolveFilePage(cand, referer) {
+        var fileUrl = cand.url;
+        var res;
+        try { res = await requestGet(fileUrl, headers(fileUrl)); } catch (e) { res = null; }
+        if (!res || !res.body) return { err: 'file page' };
+
+        var key = findTsKey(res.body);
+        var ts = await captchaToken(key, fileUrl);
+        if (!ts) return { err: typeof solveCaptcha === 'function' ? 'check failed' : 'no captcha API' };
+
+        var nonce = '';
+        try {
+            var nj = parseJson((await requestGet(fileUrl + '/n', headers(fileUrl))).body);
+            nonce = nj && nj.n ? String(nj.n) : '';
+        } catch (e) { /* the nonce is optional: unlock takes the token alone */ }
+
+        var out;
+        try {
+            out = await requestPost(fileUrl + '/unlock', {
+                'User-Agent': UA,
+                'Accept': 'application/json, text/plain, */*',
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With': 'XMLHttpRequest',
+                'Origin': 'https://cinecloud.top',
+                'Referer': fileUrl
+            }, 'ts=' + encodeURIComponent(ts) + '&bc=' + encodeURIComponent(nonce));
+        } catch (e) { return { err: 'unlock' }; }
+
+        var j = parseJson(out.body);
+        if (!j || j.ok !== true) {
+            var why = (j && (j.message || j.msg)) || ('unlock ' + (out.status || '?'));
+            return { err: '/' + String(why).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().slice(0, 46) };
+        }
+        var buttons = unlockButtons(j.html);
+        if (!buttons.length) return { err: 'no servers' };
+
+        // Stream Online / Instant first: they are the playback servers
+        var pick = null;
+        for (var i = 0; i < buttons.length && !pick; i++) {
+            if (/stream online|instant/i.test(buttons[i].label)) pick = buttons[i];
+        }
+        pick = pick || buttons[0];
+
+        var check = await probeMedia(pick.url, fileUrl);
+        if (!check) return { err: 'not a video' };
+        // a teaser is orders of magnitude smaller than the size on the row's label
+        if (check.size && cand.bytes && check.size * 8 < cand.bytes) return { err: 'teaser' };
+
+        return {
+            stream: new StreamResult({
+                url: pick.url,
+                source: 'CineFreak' + (cand.quality ? ' · ' + cand.quality + 'p' : ''),
+                quality: cand.quality || undefined,
+                headers: check.headers
+            })
+        };
     }
 
     /**
@@ -1164,15 +1309,15 @@
             : await mediaFromPlayer(playerUrl, pageUrl, 0);
         if (!mediaUrl) return null;
 
-        var hdrs = await probeMedia(mediaUrl, playerUrl);
-        if (!hdrs) return null;                               // a page, not a video: never offer it
+        var check = await probeMedia(mediaUrl, playerUrl);
+        if (!check) return null;                              // a page, not a video: never offer it
 
         var player = /streambox\.one/i.test(playerUrl) ? 'StreamBox'
             : (/vidzer\.me/i.test(playerUrl) ? 'CineFreak Player' : 'CineFreak');
         var streams = [new StreamResult({
             url: mediaUrl,
             source: player,
-            headers: hdrs
+            headers: check.headers
         })];
         if (playCache.size > 20) playCache.clear();
         playCache.set(cacheKey, { at: Date.now(), streams: streams });
@@ -1200,25 +1345,52 @@
                 links = eps[0].streams;
             }
 
-            // 1. the site's real player: a checked media URL (needs solveCaptcha, app only)
-            var played = null;
-            try { played = await playerStreams(pageUrl, html, id); } catch (e) { played = null; }
-            if (played && played.length) {
-                cb({ success: true, data: played });
-                return;
-            }
-
-            // 2. no token / channel still uploading: the page's own web links (§10)
             if (!links.length) {
                 var movie = movieLinks(html);
                 if (movie.length) links = movie;
             }
 
+            // 1. the file host, unlocked with the app's captcha token (§12): the only
+            //    route that yields a real file, checked before it is offered
+            var made = [], why = '';
+            var cands = fileCandidates(links);
+            for (var i = 0; i < cands.length && made.length < 2; i++) {
+                var got = null;
+                try { got = await resolveFilePage(cands[i], pageUrl); } catch (e) { got = { err: 'file host' }; }
+                if (got && got.stream && !made.some(function (m) { return m.url === got.stream.url; })) {
+                    made.push(got.stream);
+                }
+                else if (got && got.err && !why) why = got.err;
+            }
+
+            // 2. the site's own player API, same token (§11)
+            if (!made.length) {
+                var played = null;
+                try { played = await playerStreams(pageUrl, html, id); } catch (e) { played = null; }
+                if (played && played.length) made = played;
+                else if (!why) why = 'player unavailable';
+            }
+
+            if (made.length) {
+                cb({ success: true, data: made });
+                return;
+            }
+
+            // 3. nothing could be unlocked: keep the page links, and lead with one row
+            //    that says why, so a screenshot of the player names the failing step
             if (!links.length) {
                 links = [{ url: pageUrl, label: 'Open on CineFreak', kind: 'page' }];
             }
+            var fallback = streamResults(links, pageUrl);
+            if (why) {
+                fallback.unshift(new StreamResult({
+                    url: pageUrl,
+                    source: 'CineFreak · ' + why,
+                    headers: { 'Referer': site() + '/', 'User-Agent': UA }
+                }));
+            }
 
-            cb({ success: true, data: streamResults(links, pageUrl) });
+            cb({ success: true, data: fallback });
         } catch (e) {
             cb({ success: false, errorCode: 'STREAM_ERROR', message: (e && e.stack) || String(e) });
         }
