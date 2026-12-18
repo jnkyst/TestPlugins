@@ -18,6 +18,23 @@
     "url": "https://raw.githubusercontent.com/jnkyst/TestPlugins/main/dist/com.jnkyst.repo.4khdhub4u.sky"
   },
   {
+    "packageName": "com.jnkyst.repo.cinefreak",
+    "name": "CineFreak",
+    "version": 1,
+    "baseUrl": "https://cinefreak.ch/",
+    "description": "CineFreak plugin for TestPlugins",
+    "authors": [
+      "Jnkyst"
+    ],
+    "languages": [
+      "en"
+    ],
+    "categories": [
+      "Others"
+    ],
+    "url": "https://raw.githubusercontent.com/jnkyst/TestPlugins/main/dist/com.jnkyst.repo.cinefreak.sky"
+  },
+  {
     "packageName": "com.jnkyst.repo.hdhub4u",
     "name": "HDhub4u",
     "version": 1,

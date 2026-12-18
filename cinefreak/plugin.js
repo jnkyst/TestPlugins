@@ -1,0 +1,952 @@
+(function () {
+    'use strict';
+
+    /**
+     * CineFreak – SkyStream plugin
+     * Source site: https://cinefreak.ch/ (WordPress + custom "cinefreakv2" theme)
+     *
+     * What the site actually exposes (verified against live HTML, 2026-12-18):
+     *  - Home / category pages  : <a class="movie-card"> grid  (30 per page)
+     *  - Search                 : POST /search-api.php (st=1) -> { k }, then
+     *                             GET  /search-api.php?q=<q>&pg=<n>  with header X-CF-ST: k
+     *                             -> { results:[{t,l,i,c,q,d}], page, total_pages, suggested }
+     *  - Detail page (movie)    : h1 .pt-main / .pt-sub, .poster-image img, .cf-click-play
+     *                             background-image (backdrop), data-yt (trailer),
+     *                             "Movie Details & Info" block (IMDb, runtime, genres,
+     *                             quality …), download block: h4.movie-title + a.dlbtn-*
+     *  - Detail page (series)   : same header, plus <section id="cfSeries"> with one
+     *                             <div class="cft-it" data-k="…"> row per episode
+     *                             (a.cfs-watch + a.cfs-dl per quality)
+     *  - Playback               : the in-page player calls a Turnstile-gated endpoint
+     *                             (/wp-json/cf/v1/pl/<opaque>) and then loads
+     *                             hub.vidzer.me / streambox.one player pages.
+     *                             => there is NO direct .m3u8/.mp4 in the HTML and the
+     *                             player API answers 401 {"need":"ts"} without a valid
+     *                             Cloudflare Turnstile token, which a sandboxed plugin
+     *                             cannot mint. The plugin therefore hands out the site's
+     *                             own "Watch Online" / "Download" endpoints and marks the
+     *                             item playbackPolicy = "externalPlayerOnly".
+     */
+
+    // ------------------------------------------------------------------ config
+
+    var DEFAULT_SITE = 'https://cinefreak.ch';
+    var UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+
+    // Home rows that are built by scraping a category page (besides the home page itself).
+    var HOME_ROWS = [
+        ['WEB Series', 'web-series'],
+        ['Hindi Movies', 'hindi-movies'],
+        ['English Movies', 'english-movies'],
+        ['Dual Audio', 'dual-audio'],
+        ['Bangla Movies', 'bangla-movies']
+    ];
+
+    var CACHE_TTL = 5 * 60 * 1000;   // 5 min – the site is updated a few times a day
+    var CACHE_MAX = 40;
+    var cache = new Map();
+
+    function site() {
+        var b = (typeof manifest !== 'undefined' && manifest && manifest.baseUrl) ? String(manifest.baseUrl) : DEFAULT_SITE;
+        return b.replace(/\/+$/, '');
+    }
+
+    function headers(referer) {
+        return {
+            'User-Agent': UA,
+            'Accept': 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Referer': referer || (site() + '/')
+        };
+    }
+
+    // ------------------------------------------------------------------ http
+    //
+    // The plugin runs in three different hosts and they do NOT share one HTTP API:
+    //   * SkyStream app  -> bridge globals  http_get / http_post
+    //   * skystream-cli  -> the same bridge, but inside a Node vm context that has NO fetch
+    //                       (calling fetch() there throws "ReferenceError: fetch is not defined")
+    //   * browser / my harness -> fetch() (or axios)
+    // Every request therefore goes through requestGet()/requestPost(), which pick the first
+    // transport that actually exists. Never call fetch() directly anywhere else.
+
+    function normaliseResponse(res) {
+        if (res === null || res === undefined) return { status: 0, body: '' };
+        var status = res.status || res.statusCode || 0;
+        var body = res.body !== undefined ? res.body : (res.data !== undefined ? res.data : '');
+        if (typeof body !== 'string') {
+            try { body = JSON.stringify(body); } catch (e) { body = String(body); }
+        }
+        return { status: status, body: body };
+    }
+
+    async function requestGet(url, hdrs) {
+        if (typeof http_get === 'function') {                       // app + CLI bridge
+            return normaliseResponse(await http_get(url, hdrs));
+        }
+        if (typeof fetch === 'function') {                          // browser / node 18+ harness
+            var r = await fetch(url, { headers: hdrs, redirect: 'follow' });
+            return { status: r.status, body: await r.text() };
+        }
+        if (typeof axios !== 'undefined' && axios && axios.get) {    // last resort
+            var a = await axios.get(url, {
+                headers: hdrs,
+                responseType: 'text',
+                decompress: false,
+                validateStatus: function () { return true; }
+            });
+            return normaliseResponse(a);
+        }
+        throw new Error('No HTTP transport available (http_get / fetch / axios are all missing)');
+    }
+
+    async function requestPost(url, hdrs, bodyString) {
+        if (typeof http_post === 'function') {
+            return normaliseResponse(await http_post(url, hdrs, bodyString));
+        }
+        if (typeof fetch === 'function') {
+            var r = await fetch(url, { method: 'POST', headers: hdrs, body: bodyString, redirect: 'follow' });
+            return { status: r.status, body: await r.text() };
+        }
+        if (typeof axios !== 'undefined' && axios && axios.post) {
+            var a = await axios.post(url, bodyString, {
+                headers: hdrs,
+                validateStatus: function () { return true; }
+            });
+            return normaliseResponse(a);
+        }
+        throw new Error('No HTTP transport available (http_post / fetch / axios are all missing)');
+    }
+
+    function parseJson(text) {
+        if (!text) return {};
+        if (typeof text === 'object') return text;
+        try { return JSON.parse(text); } catch (e) { return {}; }
+    }
+
+    async function fetchText(url, referer) {
+        var key = 'T|' + url;
+        var hit = cache.get(key);
+        if (hit && Date.now() - hit.at < CACHE_TTL) return hit.v;
+
+        var res = await requestGet(url, headers(referer));
+        if (res.status && res.status >= 400) throw new Error('HTTP ' + res.status + ' for ' + url);
+        if (!res.body) throw new Error('Empty response for ' + url);
+
+        remember(key, res.body);
+        return res.body;
+    }
+
+    function remember(key, value) {
+        if (cache.size > CACHE_MAX) cache.clear();
+        cache.set(key, { at: Date.now(), v: value });
+    }
+
+    // ------------------------------------------------------------------ text utils
+
+    var ENT = {
+        amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—',
+        hellip: '…', rsquo: '’', lsquo: '‘', ldquo: '“', rdquo: '”', middot: '·', bull: '•'
+    };
+
+    function decode(s) {
+        if (!s) return '';
+        return String(s)
+            .replace(/&#x([0-9a-f]+);/gi, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
+            .replace(/&#(\d+);/g, function (_, d) { return String.fromCharCode(parseInt(d, 10)); })
+            .replace(/&([a-z]+);/gi, function (m, n) { return ENT[n.toLowerCase()] !== undefined ? ENT[n.toLowerCase()] : m; });
+    }
+
+    function stripTags(s) {
+        return decode(String(s || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, ' '));
+    }
+
+    function tidy(s) {
+        return String(s || '').replace(/\s+/g, ' ').trim();
+    }
+
+    function abs(url) {
+        if (!url) return '';
+        url = decode(url).trim();
+        if (/^https?:\/\//i.test(url)) return url;
+        if (/^\/\//.test(url)) return 'https:' + url;
+        if (url.charAt(0) === '/') return site() + url;
+        return site() + '/' + url.replace(/^\.?\//, '');
+    }
+
+    var PLACEHOLDER = '/wp-content/themes/cinefreakv2/images/placeholder.jpg';
+
+    function bigPoster(url) {
+        if (!url) return '';
+        var u = abs(url)
+            // self-hosted posters are served from whichever mirror the post was made on
+            // (cinefreak.net/.top/.app) – always point them at the active baseUrl instead
+            .replace(/^https?:\/\/(www\.)?cinefreak\.[a-z]{2,4}\//i, site() + '/')
+            .replace(/^(https?:)?\/\/(www\.)?media\.themoviedb\.org\/t\/p\//i, 'https://image.tmdb.org/t/p/');
+        // "original" posters are several MB – a card/hero never needs more than w600
+        return u.replace(/(image\.tmdb\.org\/t\/p\/)(original|w\d+(_and_h\d+_bestv2)?)\//i, '$1w600_and_h900_bestv2/');
+    }
+
+    /** some posts carry no TMDB/self-hosted poster – show the site's own placeholder instead of an empty box */
+    function posterOr(url) {
+        return bigPoster(url) || (site() + PLACEHOLDER);
+    }
+
+    /**
+     * The site titles posts for Google, not for a TV screen:
+     *   "Dune: Part Three (2026) Hindi HDTC 480p, 720p & 1080p | HEVC | Full Movie Download &
+     *    Watch Online – GDrive | ESub | CineFreak"
+     * -> "Dune: Part Three (2026) Hindi"
+     * The dropped part still reaches the UI through the tags/description.
+     */
+    var TITLE_CUT = new RegExp(
+        '\\s+\\((?:Season|S)\\s*\\d+' +
+        '|\\s+(?:Season|S)\\s*\\d+' +
+        '|\\s+\\[(?:All Episodes|New Episode Weekly|Daily New Episode)' +
+        '|\\s+(?:Download|Watch Online)\\b' +
+        '|\\s*[|]\\s*' +
+        '|\\s+[–—-]\\s+(?:GDrive|CineFreak)' +
+        '|\\s+\\[(?:Hindi|English|Bengali|Bangla|Tamil|Telugu|Malayalam|Kannada|Marathi|Punjabi|Urdu|Korean|' +
+        'Japanese|Chinese|French|Dual Audio|Multi Audio)[^\\]]*\\]' +
+        '|\\s+(?:480p|540p|576p|720p|1080p|1440p|2160p|4K)\\b' +
+        '|\\s+(?:WEB-?DL|WEBRip|BluRay|BRRip|HDRip|HDTC|HDTS|CAMRip|DS4K|HEVC|HQ|PRE-?DVD)\\b',
+        'i'
+    );
+
+    // keeps the two "Dune: Part Three (2026)" releases apart (Hindi vs English)
+    var LANG_RE = new RegExp('\\b(Hindi Dubbed|Hindi Line|Hindi|Bangla Dubbed|Bangla|Bengali|Tamil|Telugu|' +
+        'Malayalam|Kannada|Marathi|Punjabi|Urdu|English|Korean|Japanese|Chinese|French|Dual Audio|Multi Audio)\\b', 'i');
+
+    // "… Bengali SonyLIV Original Web series", "… Hindi Amazon Prime Video Original Web series"
+    var PLATFORM_TAIL = new RegExp(
+        '\\s+(?:(?:Netflix|Amazon Prime Video|Amazon|Prime Video|Disney\\+ Hotstar|Disney\\+|JioHotstar|Hotstar|' +
+        'SonyLIV|Sony|HBO Max|HBO|BBC One|BBC|Hulu|ZEE5|Zee|Hoichoi|Bongo BD|ALTBalaji|TVING|SBS|' +
+        'NHK Educational TV|Tokyo MX|Mango TV|Apple TV\\+|MX Player|Aha|Star Plus|Star|Colors|MTV|Voot|' +
+        'Sun NXT|JioCinema)\\s+)?' +
+        'Original(?:\\s+(?:Web\\s*Series|Web|Series|Reality\\s*Show|TV\\s*Show|Show|Drama|Movie|Film|Content))?\\s*$',
+        'i'
+    );
+
+    function displayTitle(raw) {
+        var full = tidy(decode(raw)).replace(/\s*[|–-]\s*CineFreak\s*$/i, '');
+        var lang = firstMatch(LANG_RE, full);
+
+        var t = full;
+        var m = TITLE_CUT.exec(t);
+        if (m && m.index > 3) t = t.slice(0, m.index);
+        t = tidy(t).replace(/[\s,|–-]+$/, '');
+
+        // trailing "… Original Web series" / "… Web Series" noise
+        t = tidy(t.replace(PLATFORM_TAIL, '').replace(/\s+Web\s*Series\s*$/i, '').replace(/\s+Original\s*$/i, ''));
+
+        if (lang && !(new RegExp('\\b' + lang.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i')).test(t)) {
+            t = t + ' ' + lang;
+        }
+        return t || tidy(raw);
+    }
+
+    /**
+     * Page tags arrive as genres, a quality blob and sometimes the whole SEO title
+     * ("Hindi Disney+ Hotstar Original Web series Season 20 [New Episode Weekly] Download
+     * & Watch Online [WEB-DL] 480p | 720p | 1080p HEVC | GDrive | ESub – CineFreak").
+     * Keep the short ones, drop the SEO noise, normalise "a | b" to "a · b".
+     */
+    function tidyTag(t) {
+        t = tidy(String(t || ''))
+            .replace(/\s*[|]\s*/g, ' · ')
+            .replace(/[[\]{}()]/g, ' ')
+            .replace(/\s{2,}/g, ' ')
+            .replace(/(\s*·\s*)+/g, ' · ')
+            .replace(/^[\s,.;:–—-]+|[\s,.;:–—-]+$/g, '');
+        if (!t || t.length > 60) return '';
+        if (/download|watch online|gdrive|\besub\b|cinefreak|telegram|join\b/i.test(t)) return '';
+        return t;
+    }
+
+    /** "Episode 103 NEW" -> "Episode 103" – the template renders its badge inside the label */
+    function stripBadge(t) {
+        return tidy(String(t || '')
+            .replace(/\s+\b(?:NEW|HOT|FREE|ADDED|PREMIUM|LATEST)\b(?:\s+\b(?:NEW|HOT|FREE|ADDED)\b)*\s*$/gi, ''));
+    }
+
+    function tidyTags(list) {
+        return dedupe(list.map(tidyTag).filter(Boolean));
+    }
+
+    function dedupe(list) {
+        var out = [], seen = {};
+        (list || []).forEach(function (x) {
+            var k = String(x).toLowerCase();
+            if (!x || seen[k]) return;
+            seen[k] = 1;
+            out.push(x);
+        });
+        return out;
+    }
+
+    function attr(attrs, name) {
+        var m = new RegExp(name + '\\s*=\\s*"([^"]*)"', 'i').exec(attrs);
+        if (!m) m = new RegExp(name + "\\s*=\\s*'([^']*)'", 'i').exec(attrs);
+        return m ? decode(m[1]) : '';
+    }
+
+    function hasClass(attrs, cls) {
+        var c = attr(attrs, 'class');
+        return new RegExp('(^|\\s)' + cls + '(\\s|$)').test(c);
+    }
+
+    function firstMatch(re, s) {
+        var m = re.exec(s);
+        return m ? m[1] : '';
+    }
+
+    function allMatches(re, s) {
+        var out = [], m;
+        re.lastIndex = 0;
+        while ((m = re.exec(s))) out.push(m);
+        return out;
+    }
+
+    // ------------------------------------------------------------------ cards
+
+    var ANCHOR_RE = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+
+    /**
+     * Parses every <a class="movie-card"> block of a listing page.
+     * @returns {Array<{title:string,url:string,poster:string,type:string,tags:string[]}>}
+     */
+    function parseCards(html) {
+        var items = [];
+        var seen = {};
+        var m;
+
+        ANCHOR_RE.lastIndex = 0;
+        while ((m = ANCHOR_RE.exec(html))) {
+            var attrs = m[1], inner = m[2];
+            if (!hasClass(attrs, 'movie-card')) continue;
+
+            var href = attr(attrs, 'href');
+            if (!href) continue;
+            var url = abs(href);
+            if (seen[url]) continue;
+
+            var title = tidy(stripTags(firstMatch(/<h3[^>]*class="[^"]*movie-card-title[^"]*"[^>]*>([\s\S]*?)<\/h3>/i, inner)));
+            var poster = firstMatch(/<img[^>]+src="([^"]+)"/i, inner);
+            if (!title) title = tidy(decode(attr(attrs, 'aria-label')).replace(/\s*details$/i, ''));
+            if (!title) continue;
+
+            var tags = dedupe(allMatches(/<span[^>]*class="[^"]*movie-card-format[^"]*"[^>]*>([\s\S]*?)<\/span>/gi, inner)
+                .map(function (x) { return tidy(stripTags(x[1])); })
+                .filter(Boolean));
+
+            var season = tidy(stripTags(firstMatch(/<span[^>]*class="[^"]*cf-season[^"]*"[^>]*>([\s\S]*?)<\/span>/i, inner)));
+            if (season) tags.push(season);
+
+            // series cards carry nothing but an "S9" badge – the language is only in the
+            // card's SEO title, and a bare "S9" makes a poor one-line description
+            if (!tags.some(function (t) { return LANG_RE.test(t); })) {
+                var lang = /dual audio|multi audio/i.test(title) ? 'Dual Audio' : firstMatch(LANG_RE, title);
+                if (lang) tags.push(lang);
+            }
+
+            seen[url] = 1;
+            items.push({
+                title: displayTitle(title),
+                rawTitle: title,
+                url: url,
+                poster: posterOr(poster),
+                type: detectType(title, tags, inner),
+                tags: dedupe(tags),
+                trending: /trending-sharp|nf-b-hot/i.test(inner)
+            });
+        }
+        return items;
+    }
+
+    function detectType(title, tags, innerHtml) {
+        var hay = (tags || []).join(' ') + ' ' + title;
+
+        // a "single drama" (Bangla natok / telefilm) is one video, not a season
+        if (/\b(single drama|natok|tele-?film)\b/i.test(hay) && !/\bseason\s*\d+/i.test(title)) return 'movie';
+        if (/web[\s-]?series/i.test(hay)) return 'series';
+        if (/\bseason\s*\d+|\b(?:s\d{1,2})\b\s*\[|\ball episodes\b|\bnew episode weekly\b|\bdaily new episode\b|\bepisode\s*\d+\b/i.test(title)) return 'series';
+        if (innerHtml && /class="[^"]*cf-season[^"]*"/.test(innerHtml)) return 'series';
+        return 'movie';
+    }
+
+    function toItem(c) {
+        return new MultimediaItem({
+            title: c.title,
+            url: c.url,
+            posterUrl: c.poster,
+            bannerUrl: c.poster,
+            type: c.type,
+            description: tidyTags(c.tags || []).join(' · '),
+            headers: { 'Referer': site() + '/' }
+        });
+    }
+
+    // ------------------------------------------------------------------ getHome
+
+    async function getHome(cb) {
+        try {
+            var homeHtml = await fetchText(site() + '/');
+            var all = parseCards(homeHtml);
+
+            var trending = all.filter(function (c) { return c.trending; });
+            // the home page does not label every trending card – fall back to the newest uploads
+            if (trending.length < 6) trending = all.slice(0, 12);
+
+            var home = {
+                'Trending': trending.slice(0, 15).map(toItem),
+                'Latest Releases': all.slice(0, 30).map(toItem)
+            };
+
+            // extra rows: category pages, fetched in parallel and skipped when they fail
+            var rows = await Promise.allSettled(HOME_ROWS.map(function (r) {
+                return fetchText(site() + '/' + r[1] + '/');
+            }));
+
+            rows.forEach(function (res, i) {
+                if (res.status !== 'fulfilled') return;
+                var cards = parseCards(res.value).slice(0, 25);
+                if (cards.length) home[HOME_ROWS[i][0]] = cards.map(toItem);
+            });
+
+            cb({ success: true, data: home });
+        } catch (e) {
+            cb({ success: false, errorCode: 'HOME_ERROR', message: (e && e.stack) || String(e) });
+        }
+    }
+
+    // ------------------------------------------------------------------ search
+
+    /**
+     * The site's own search backend (Typesense proxied by /search-api.php).
+     * A POST {st:1} returns a short-lived key that is sent as X-CF-ST; the key is
+     * optional in practice, so the plugin works either way.
+     */
+    async function searchApi(query, page) {
+        var base = site() + '/search-api.php';
+        var key = '';
+
+        try {
+            var formHeaders = headers(site() + '/fast-search/');
+            formHeaders['Content-Type'] = 'application/x-www-form-urlencoded';
+            formHeaders['Accept'] = 'application/json';
+            formHeaders['X-Requested-With'] = 'XMLHttpRequest';
+
+            var tok = await requestPost(base, formHeaders, 'st=1');
+            key = parseJson(tok.body).k || '';
+        } catch (e) { /* the key is optional – search works without it */ }
+
+        var q = String(query);
+        if (q.normalize) q = q.normalize('NFC');
+        var url = base + '?q=' + encodeURIComponent(q) + '&pg=' + (page || 1);
+
+        var h = headers(site() + '/fast-search/');
+        h['Accept'] = 'application/json';
+        if (key) h['X-CF-ST'] = key;
+
+        var res = await requestGet(url, h);
+        if (res.status && res.status >= 400) throw new Error('HTTP ' + res.status + ' from the search API');
+        var json = parseJson(res.body);
+
+        if (json && json.renew && key) {          // key went stale – retry once without it
+            delete h['X-CF-ST'];
+            res = await requestGet(url + '&_r=1', h);
+            json = parseJson(res.body);
+        }
+        return json || {};
+    }
+
+    async function search(query, cb) {
+        try {
+            query = tidy(query);
+            if (!query) return cb({ success: true, data: [] });
+
+            var json = await searchApi(query, 1);
+            var results = (json.results || []).map(function (r) {
+                var slug = String(r.l || '');
+                try { slug = decodeURIComponent(slug); } catch (e) { }
+                var rawTitle = tidy(decode(r.t));
+                var cats = String(r.c || '').split(',').map(tidy).filter(Boolean);
+                return new MultimediaItem({
+                    title: displayTitle(rawTitle),
+                    url: site() + '/' + encodeURIComponent(slug) + '/',
+                    posterUrl: posterOr(r.i),
+                    bannerUrl: posterOr(r.i),
+                    type: detectType(rawTitle, cats.concat(r.q ? [r.q] : []), ''),
+                    description: dedupe([r.q].concat(cats)).join(' · '),
+                    headers: { 'Referer': site() + '/' }
+                });
+            });
+
+            cb({ success: true, data: results });
+        } catch (e) {
+            cb({ success: false, errorCode: 'SEARCH_ERROR', message: (e && e.stack) || String(e) });
+        }
+    }
+
+    // ------------------------------------------------------------------ detail page
+
+    function parseInfoBlock(html) {
+        var body = html;
+        var out = {};
+
+        out.imdb = parseFloat(firstMatch(/IMDb Rating:?\s*<\/b>\s*([\d.]+)\s*\/\s*10/i, body)) || undefined;
+        out.runtimeText = tidy(stripTags(firstMatch(/Runtime:\s*<\/b>\s*([^<]*)</i, body)));
+        out.year = parseInt(firstMatch(/Release Date:\s*<\/b>\s*[A-Za-z]+\s+\d{1,2},\s*(\d{4})/i, body), 10) || undefined;
+        out.quality = tidy(stripTags(firstMatch(/Quality:\s*<\/b>\s*([^<]*)</i, body)));
+        out.language = tidy(stripTags(firstMatch(/Language:\s*<\/b>\s*([^<]*)</i, body)));
+        out.country = tidy(stripTags(firstMatch(/Country:\s*<\/b>\s*([^<]*)</i, body)));
+
+        var genres = tidy(stripTags(firstMatch(/Genres:\s*<\/b>\s*([^<]*)</i, body)));
+        if (genres) out.genres = genres.split(',').map(tidy).filter(Boolean);
+
+        var mins = 0;
+        var h = firstMatch(/(\d+)\s*Hours?/i, out.runtimeText);
+        var mi = firstMatch(/(\d+)\s*Minutes?/i, out.runtimeText);
+        if (h) mins += parseInt(h, 10) * 60;
+        if (mi) mins += parseInt(mi, 10);
+        if (mins) out.duration = mins;
+
+        // plot: the paragraph right after "Plot Summary / Storyline"
+        var plot = firstMatch(/Plot Summary[^<]*<\/span><\/h3>\s*<p>([\s\S]*?)<\/p>/i, body);
+        if (!plot) plot = firstMatch(/Storyline[^<]*<\/span><\/h3>\s*<p>([\s\S]*?)<\/p>/i, body);
+        if (plot) out.plot = tidy(stripTags(plot));
+
+        return out;
+    }
+
+    function parseHeader(html) {
+        var h1 = firstMatch(/<h1[^>]*class="[^"]*page-title[^"]*"[^>]*>([\s\S]*?)<\/h1>/i, html);
+        var main = tidy(stripTags(firstMatch(/<span[^>]*class="[^"]*pt-main[^"]*"[^>]*>([\s\S]*?)<\/span>/i, h1 || html)));
+        var sub = tidy(stripTags(firstMatch(/<span[^>]*class="[^"]*pt-sub[^"]*"[^>]*>([\s\S]*?)<\/span>/i, h1 || html)));
+
+        // older posts (pre-2025 template) have a plain <h1 class="page-title">:
+        // "Mouse 2021 (Season 1) WEB-DL {Korean} K-Drama Download | Direct Download"
+        if (!main) {
+            var raw = tidy(stripTags(h1));
+            if (!raw) {
+                raw = tidy(decode(firstMatch(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i, html)))
+                    .replace(/\s*\|\s*CINEFREAK\s*$/i, '');
+            }
+            main = displayTitle(raw);
+        }
+
+        var year = parseInt(firstMatch(/\((\d{4})\)/, main), 10);
+        if (!year) {                       // "Mouse 2021" has no brackets around the year
+            var plain = parseInt(firstMatch(/\b(19\d{2}|20[0-2]\d)\b/, main), 10);
+            if (!isNaN(plain)) year = plain;
+        }
+        var cleanTitle = tidy(main.replace(/\s*\(\d{4}\)\s*$/, '')) || main;
+
+        var poster = firstMatch(/<div[^>]*class="[^"]*poster-image[^"]*"[^>]*>[\s\S]*?<img[^>]+src="([^"]+)"/i, html);
+        if (!poster) poster = firstMatch(/<img[^>]*class="[^"]*wp-post-image[^"]*"[^>]*src="([^"]+)"/i, html);
+        if (!poster) poster = firstMatch(/<meta[^>]*property="og:image"[^>]*content="([^"]+)"/i, html);
+        if (poster && /admin-ajax\.php/i.test(poster)) poster = '';
+
+        var banner = firstMatch(/class="[^"]*cf-click-play[^"]*"[^>]*background-image:\s*url\(['"]?([^'")]+)/i, html);
+        if (!banner) banner = firstMatch(/class="[^"]*cft-start[^"]*"[^>]*background-image:\s*url\(['"]?([^'")]+)/i, html);
+
+        var trailer = firstMatch(/data-yt="([^"]+)"/i, html);
+
+        var tags = allMatches(/<span[^>]*class="[^"]*badge[^"]*"[^>]*>\s*<a[^>]*>([\s\S]*?)<\/a>\s*<\/span>/gi, html)
+            .map(function (x) { return tidy(stripTags(x[1])); })
+            .filter(Boolean);
+
+        var descr = tidy(decode(firstMatch(/<meta[^>]*property="og:description"[^>]*content="([^"]*)"/i, html)));
+
+        return {
+            title: cleanTitle,
+            sub: sub,
+            year: year,
+            poster: poster ? bigPoster(poster) : '',
+            banner: banner ? abs(banner).replace(/(image\.tmdb\.org\/t\/p\/)(original|w\d+(_and_h\d+_bestv2)?)\//, '$1w1280/') : '',
+            trailer: trailer,
+            tags: tags,
+            description: descr
+        };
+    }
+
+    /** "You May Also Like" block at the bottom of every detail page. */
+    function parseRecommendations(html, selfUrl) {
+        var i = html.search(/You May Also Like/i);
+        if (i < 0) return [];
+        var slice = html.slice(i, i + 40000);
+        var end = slice.indexOf('</main>');
+        if (end > 0) slice = slice.slice(0, end);
+
+        return parseCards(slice)
+            .filter(function (c) { return c.url !== selfUrl; })
+            .slice(0, 10)
+            .map(toItem);
+    }
+
+    function isSeriesPage(html, href) {
+        if (/id="cfSeries"/.test(html)) return true;
+        if (/"type"\s*:\s*"series"/i.test(html)) return true;
+        if (href && /-\d{4}-(season-\d+|.*full-series)/i.test(href)) return true;
+
+        var title = firstMatch(/<h1[^>]*class="[^"]*page-title[^"]*"[^>]*>([\s\S]*?)<\/h1>/i, html);
+        if (!title) title = firstMatch(/<meta[^>]*property="og:title"[^>]*content="([^"]*)"/i, html);
+        title = stripTags(title);
+
+        if (/\b(?:web[\s-]?series|k-?drama|season\s*\d+|all episodes|episode\s*\d+)\b/i.test(title) &&
+            !/\bfull movie\b/i.test(title)) return true;
+        return false;
+    }
+
+    /**
+     * All anchors inside a page slice that carry a given class.
+     * Decoy anchors are skipped: every real link block on CineFreak is duplicated once
+     * inside <div class="c52ab8e" aria-hidden="true"> (ad cloaking) and those copies
+     * carry tabindex="-1" plus different tokens than the buttons the user sees.
+     */
+    function anchorsWithClass(html, cls) {
+        var out = [], m;
+        ANCHOR_RE.lastIndex = 0;
+        while ((m = ANCHOR_RE.exec(html))) {
+            if (!hasClass(m[1], cls)) continue;
+            if (/tabindex\s*=\s*["']-1["']/i.test(m[1])) continue;
+            if (/aria-hidden\s*=\s*["']true["']/i.test(m[1])) continue;
+
+            var href = attr(m[1], 'href');
+            if (href) out.push({ href: abs(href), attrs: m[1], inner: m[2], index: m.index });
+        }
+        return out;
+    }
+
+    function qualityFrom(text) {
+        var q = firstMatch(/\b(480p|540p|576p|720p|1080p|1440p|2160p|4K)\b/i, text);
+        var size = firstMatch(/([\d.]+\s*(?:GB|MB))/i, text);
+        if (q && size) return q + ' · ' + size.replace(/\s+/g, ' ');
+        if (q) return q;
+        if (size) return size.replace(/\s+/g, ' ');
+        return '';
+    }
+
+    /** Movie page: "<h4 class=movie-title>quality block</h4> + a.dlbtn-download / a.dlbtn-watch" */
+    function movieLinks(html) {
+        var links = [];
+        var seen = {};
+        var cuts = [];
+        var re = /<h4[^>]*class="[^"]*movie-title[^"]*"[^>]*>/gi, m;
+
+        while ((m = re.exec(html))) cuts.push({ at: m.index, end: m.index + m[0].length });
+
+        var segments = cuts.map(function (c, i) {
+            return {
+                label: tidy(stripTags(html.slice(c.end, html.indexOf('</h4>', c.end) > -1 ? html.indexOf('</h4>', c.end) : c.end))),
+                block: html.slice(c.at, i + 1 < cuts.length ? cuts[i + 1].at : Math.min(html.length, c.at + 4000))
+            };
+        });
+
+        // No h4 blocks: old pages wrap the movie links in download-links-div containers.
+        // Never fall back to the whole document – on a series page that would scoop up
+        // every episode's own buttons (#cfSeries holds 100+ of them) as "movie" links.
+        if (!segments.length) {
+            var divs = allMatches(/<div[^>]*class="[^"]*download-links-div[^"]*"[^>]*>/gi, html);
+            segments = divs.map(function (d, i) {
+                var from = d.index;
+                var to = i + 1 < divs.length ? divs[i + 1].index
+                    : Math.min(html.length, from + 8000);
+                var block = html.slice(from, to);
+                return { label: tidy(stripTags(firstMatch(/<h[34][^>]*>([\s\S]*?)<\/h[34]>/i, block))), block: block };
+            });
+        }
+
+        // still nothing: use the page minus the episode timeline
+        if (!segments.length) {
+            var sIdx = html.indexOf('id="cfSeries"');
+            var trimmed = html;
+            if (sIdx > -1) {
+                var eIdx = html.indexOf('</section>', sIdx);
+                trimmed = html.slice(0, sIdx) + (eIdx > sIdx ? html.slice(eIdx) : '');
+            }
+            segments = [{ label: '', block: trimmed }];
+        }
+
+        segments.forEach(function (seg) {
+            var q = qualityFrom(seg.label);
+            anchorsWithClass(seg.block, 'dlbtn-watch').forEach(function (a) {
+                var label = q ? 'Watch Online · ' + q : 'Watch Online';
+                push(links, seen, a.href, label, 'watch');
+            });
+            anchorsWithClass(seg.block, 'dlbtn-download').forEach(function (a) {
+                var label = q ? 'Download · ' + q : 'Download';
+                push(links, seen, a.href, label, 'download');
+            });
+        });
+
+        return links;
+    }
+
+    function push(list, seen, url, label, kind) {
+        if (!url || seen[url]) return;
+        if (!/^https?:\/\//i.test(url)) return;
+        seen[url] = 1;
+        list.push({ url: url, label: label, kind: kind });
+    }
+
+    /**
+     * Series page: <section id="cfSeries"> holds one row per episode.
+     *  - <div class="cft-grp" data-s="05">  opens a season group
+     *  - <div class="cft-it" data-k="es05e01"> a single episode (a.cfs-watch + a.cfs-dl per quality)
+     *  - <div class="cft-pack" data-k="ps05e01-08"> a "combo pack" = several episodes in one file,
+     *    skipped here so it does not show up as a fake episode.
+     */
+    function parseEpisodes(html, pageUrl) {
+        var start = html.indexOf('id="cfSeries"');
+        if (start < 0) return [];
+
+        var stop = html.indexOf('<p class="cfs-help"', start);
+        if (stop < 0) stop = html.indexOf('</section>', start);
+        var section = html.slice(start, stop > start ? stop : html.length);
+
+        var marks = allMatches(/<div class="(cft-grp|cft-it|cft-pack)[^"]*"([^>]*)>/g, section);
+        var episodes = [];
+        var seen = {};
+        var season = 1;
+
+        for (var i = 0; i < marks.length; i++) {
+            var m = marks[i];
+            var kind = m[1];
+            var attrs = m[2];
+
+            if (kind === 'cft-grp') {
+                var gs = parseInt(attr(attrs, 'data-s'), 10);
+                if (!isNaN(gs)) season = gs;
+                continue;
+            }
+            if (kind !== 'cft-it') continue;            // combo packs are not episodes
+
+            var end = (i + 1 < marks.length) ? marks[i + 1].index : section.length;
+            var chunk = section.slice(m.index + m[0].length, end);
+
+            var key = attr(attrs, 'data-k');
+            var epLabel = stripBadge(tidy(stripTags(firstMatch(/<div class="cft-info">\s*<b>([\s\S]*?)<\/b>/, chunk))));
+            var epName = stripBadge(tidy(stripTags(firstMatch(/class="[^"]*cft-epn[^"]*"[^>]*>([\s\S]*?)<\/span>/, chunk))));
+            if (!epLabel && !key) continue;
+
+            var rowSeason = parseInt(firstMatch(/cft-date[^>]*>\s*<b>\s*(?:Season\s*)?(\d+)/i, chunk), 10);
+            var rawNum = parseInt(firstMatch(/(\d+)/, epLabel), 10);
+            var epNum = isNaN(rawNum) ? (episodes.length + 1) : rawNum;
+            var id = key || ('s' + season + 'e' + epNum);
+            if (seen[id]) continue;
+            seen[id] = 1;
+
+            var watch = anchorsWithClass(chunk, 'cfs-watch')[0];
+            var downloads = anchorsWithClass(chunk, 'cfs-dl').map(function (a) {
+                var q = tidy(stripTags(firstMatch(/<b>([\s\S]*?)<\/b>/, a.inner)));
+                return { url: a.href, label: q ? 'Download · ' + q : 'Download', kind: 'download' };
+            });
+
+            var streams = [];
+            if (watch) streams.push({ url: watch.href, label: 'Watch Online', kind: 'watch' });
+            downloads.forEach(function (d) { streams.push(d); });
+
+            episodes.push({
+                id: id,
+                season: isNaN(rowSeason) ? season : rowSeason,
+                episode: epNum,
+                name: epName ? (epLabel || ('Episode ' + epNum)) + ' · ' + epName : (epLabel || ('Episode ' + epNum)),
+                streams: streams
+            });
+        }
+
+        episodes.sort(function (a, b) { return a.season - b.season || a.episode - b.episode; });
+
+        // rows without a single usable link (decoy-only / not uploaded yet) are not playable
+        var playable = episodes.filter(function (e) { return e.streams.length > 0; });
+        return playable.length ? playable : episodes;
+    }
+
+    function streamResults(links, referer) {
+        var seen = {};
+        return (links || []).filter(function (l) {
+            if (!l.url || seen[l.url]) return false;
+            seen[l.url] = 1;
+            return true;
+        }).map(function (l) {
+            return new StreamResult({
+                url: l.url,
+                source: l.label,
+                headers: { 'Referer': referer || (site() + '/'), 'User-Agent': UA }
+            });
+        });
+    }
+
+    function episodeUrl(pageUrl, id) {
+        return pageUrl + (pageUrl.indexOf('?') > -1 ? '&' : '?') + 'cfep=' + encodeURIComponent(id);
+    }
+
+    function episodeIdFromUrl(url) {
+        var m = /[?&]cfep=([^&#]+)/.exec(url || '');
+        return m ? decodeURIComponent(m[1]) : '';
+    }
+
+    function pageStatus(html, hint) {
+        // explicit badge/class, looked up inside class="" only – the raw page is full of CSS
+        var cls = firstMatch(/class="[^"]*\bstatus-(completed|ongoing|upcoming)\b[^"]*"/i, html);
+        if (cls) return cls.toLowerCase();
+
+        var words = tidy(stripTags(hint || '') + ' ' +
+            stripTags(firstMatch(/<span[^>]*class="[^"]*pt-sub[^"]*"[^>]*>([\s\S]*?)<\/span>/i, html)));
+
+        // "… Season 20 [New Episode Weekly] …" / "… [Daily New Episode] …" → still airing
+        if (/new episode weekly|daily new episode|new episodes? every|ongoing|airing|returning series/i.test(words)) {
+            return 'ongoing';
+        }
+        // the template paints a NEW badge on the newest episode of a running show
+        if (/class="[^"]*cfs-new[^"]*"/i.test(html)) return 'ongoing';
+        if (/all episodes|\bcompleted\b|\bcomplete\b|season finale|series finale/i.test(words)) return 'completed';
+        return undefined;
+    }
+
+    function cleanPageUrl(url) {
+        return String(url || '').replace(/([?&])cfep=[^&#]*&?/, '$1').replace(/[?&]$/, '');
+    }
+
+    // ------------------------------------------------------------------ load
+
+    async function load(url, cb) {
+        try {
+            var pageUrl = cleanPageUrl(url);
+            var html = await fetchText(pageUrl);
+            var head = parseHeader(html);
+            var info = parseInfoBlock(html);
+            var series = isSeriesPage(html, pageUrl);
+
+            var description = info.plot || head.description || '';
+            var tags = [];
+            if (info.genres) tags = tags.concat(info.genres);
+            head.tags.forEach(function (t) { if (tags.indexOf(t) === -1) tags.push(t); });
+            if (info.quality) tags.push(info.quality);
+            if (info.language) tags.push(info.language);
+
+            // "Bigg Boss" -> "Bigg Boss (2026)" unless the year is already in the title
+            var year = head.year || info.year;
+            var title = head.title || head.sub || '';
+            if (year && title && !new RegExp('\\b' + year + '\\b').test(title)) title += ' (' + year + ')';
+
+            var item = {
+                title: title,
+                url: pageUrl,
+                posterUrl: head.poster,
+                bannerUrl: head.banner || head.poster,
+                type: series ? 'series' : 'movie',
+                description: description || head.sub,
+                year: year,
+                score: info.imdb,
+                duration: info.duration,
+                status: pageStatus(html, head.sub) || (series ? 'ongoing' : 'completed'),
+                contentRating: /class="[^"]*\bcf-age\b/i.test(html) ? '18+' : undefined,
+                isAdult: false,
+                tags: tidyTags(tags).slice(0, 10),
+                playbackPolicy: 'externalPlayerOnly',
+                headers: { 'Referer': site() + '/' }
+            };
+
+            if (head.trailer) {
+                item.trailers = [new Trailer({
+                    name: 'Official Trailer',
+                    url: 'https://www.youtube.com/watch?v=' + head.trailer
+                })];
+            }
+
+            if (series) {
+                var eps = parseEpisodes(html, pageUrl);
+
+                // legacy posts sell a whole season as ONE file ("Mouse 2021 (Season 1) HD 720p"),
+                // there are no per-episode rows – expose it as a single episode
+                if (!eps.length) {
+                    var pack = movieLinks(html);
+                    if (pack.length) {
+                        eps = [{
+                            id: 'pack',
+                            season: 1,
+                            episode: 1,
+                            name: 'Full Season',
+                            streams: pack
+                        }];
+                    }
+                }
+                item.episodes = eps.map(function (e) {
+                    return new Episode({
+                        name: e.name,
+                        url: episodeUrl(pageUrl, e.id),
+                        season: e.season,
+                        episode: e.episode,
+                        posterUrl: head.poster,
+                        headers: { 'Referer': site() + '/' },
+                        playbackPolicy: 'externalPlayerOnly',
+                        dubStatus: /dubb?ed|dual audio/i.test(head.sub + ' ' + tags.join(' ')) ? 'dub'
+                            : (/(?:e?sub|subtitl)/i.test(head.sub + ' ' + tags.join(' ')) ? 'sub' : undefined),
+                        streams: streamResults(e.streams, pageUrl)
+                    });
+                });
+                item.streams = item.episodes.length ? [] : streamResults(movieLinks(html), pageUrl);
+            } else {
+                item.streams = streamResults(movieLinks(html), pageUrl);
+                item.episodes = [];
+            }
+
+            if (!item.title) throw new Error('Could not parse the title of ' + pageUrl);
+
+            var recs = parseRecommendations(html, pageUrl);
+            if (recs.length) item.recommendations = recs;
+
+            cb({ success: true, data: new MultimediaItem(item) });
+        } catch (e) {
+            cb({ success: false, errorCode: 'LOAD_ERROR', message: (e && e.stack) || String(e) });
+        }
+    }
+
+    // ------------------------------------------------------------------ loadStreams
+
+    async function loadStreams(url, cb) {
+        try {
+            var pageUrl = cleanPageUrl(url);
+            var html = await fetchText(pageUrl);
+            var id = episodeIdFromUrl(url);
+            var links = [];
+
+            var eps = id ? parseEpisodes(html, pageUrl) : [];
+
+            if (id) {
+                var ep = eps.filter(function (e) { return e.id === id; })[0];
+                if (ep) links = ep.streams;
+            } else {
+                // loadStreams was called on the show page itself (no "?cfep=…"):
+                // hand back the first episode rather than a pile of unlabelled links
+                eps = eps.length ? eps : parseEpisodes(html, pageUrl);
+                if (eps.length) links = eps[0].streams;
+            }
+
+            if (!links.length) {
+                var movie = movieLinks(html);
+                if (movie.length) links = movie;
+            }
+
+            if (!links.length) {
+                // last resort: send the user to the page itself (its own player handles
+                // the Cloudflare check that a plugin sandbox cannot pass)
+                links = [{ url: pageUrl, label: 'Open on CineFreak', kind: 'page' }];
+            }
+
+            cb({ success: true, data: streamResults(links, pageUrl) });
+        } catch (e) {
+            cb({ success: false, errorCode: 'STREAM_ERROR', message: (e && e.stack) || String(e) });
+        }
+    }
+
+    // ------------------------------------------------------------------ exports
+
+    globalThis.getHome = getHome;
+    globalThis.search = search;
+    globalThis.load = load;
+    globalThis.loadStreams = loadStreams;
+})();
