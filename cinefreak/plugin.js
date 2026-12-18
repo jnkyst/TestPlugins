@@ -24,8 +24,14 @@
      *                             player API answers 401 {"need":"ts"} without a valid
      *                             Cloudflare Turnstile token, which a sandboxed plugin
      *                             cannot mint. The plugin therefore hands out the site's
-     *                             own "Watch Online" / "Download" endpoints and marks the
-     *                             item playbackPolicy = "externalPlayerOnly".
+     *                             own "Watch Online" / "Download" endpoints.
+     *
+     * Two SkyStream rules learned from the app's own source (not the site):
+     *  - Play is enabled only when details.episodes is non-empty
+     *    (DetailsActionButtons -> onPressed: `details.episodes!.isNotEmpty`),
+     *    so a movie must return exactly one episode carrying its links.
+     *  - playbackPolicy is a label, not a switch: the app shows it as a badge
+     *    next to the rating and hides it for "none". It never disables Play.
      */
 
     // ------------------------------------------------------------------ config
@@ -846,9 +852,15 @@
                 contentRating: /class="[^"]*\bcf-age\b/i.test(html) ? '18+' : undefined,
                 isAdult: false,
                 tags: tidyTags(tags).slice(0, 10),
-                playbackPolicy: 'externalPlayerOnly',
+                // NB: playbackPolicy is display-only in SkyStream (it prints a
+                // badge next to the rating and hides it for "none"). It does
+                // NOT gate Playback – so it is left at the default.
                 headers: { 'Referer': site() + '/' }
             };
+
+            // "Dubbed" / "Subbed" for this post, used by every episode below.
+            var dub = /dubb?ed|dual audio/i.test(head.sub + ' ' + tags.join(' ')) ? 'dub'
+                : (/(?:e?sub|subtitl)/i.test(head.sub + ' ' + tags.join(' ')) ? 'sub' : undefined);
 
             if (head.trailer) {
                 item.trailers = [new Trailer({
@@ -882,16 +894,31 @@
                         episode: e.episode,
                         posterUrl: head.poster,
                         headers: { 'Referer': site() + '/' },
-                        playbackPolicy: 'externalPlayerOnly',
-                        dubStatus: /dubb?ed|dual audio/i.test(head.sub + ' ' + tags.join(' ')) ? 'dub'
-                            : (/(?:e?sub|subtitl)/i.test(head.sub + ' ' + tags.join(' ')) ? 'sub' : undefined),
+                        dubStatus: dub,
                         streams: streamResults(e.streams, pageUrl)
                     });
                 });
                 item.streams = item.episodes.length ? [] : streamResults(movieLinks(html), pageUrl);
             } else {
-                item.streams = streamResults(movieLinks(html), pageUrl);
-                item.episodes = [];
+                // SkyStream only enables the Play button when the loaded item
+                // carries at least one episode: DetailsActionButtons wires
+                // onPressed to `details.episodes!.isNotEmpty` (a movie with an
+                // empty episodes[] gets a dead, greyed-out Play). So a movie
+                // ships ONE episode – the movie itself – pointing at its own
+                // page, with the links hung on it. isMovie stays true, so the
+                // app hides the episode list and Download keeps working.
+                var movieStreams = streamResults(movieLinks(html), pageUrl);
+                item.streams = movieStreams;
+                item.episodes = [new Episode({
+                    name: title || 'Full Movie',
+                    url: pageUrl,
+                    season: 1,
+                    episode: 1,
+                    posterUrl: head.poster,
+                    headers: { 'Referer': site() + '/' },
+                    dubStatus: dub,
+                    streams: movieStreams
+                })];
             }
 
             if (!item.title) throw new Error('Could not parse the title of ' + pageUrl);
