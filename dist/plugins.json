@@ -20,7 +20,7 @@
   {
     "packageName": "com.jnkyst.repo.cinefreak",
     "name": "CineFreak",
-    "version": 1,
+    "version": 11,
     "baseUrl": "https://cinefreak.ch/",
     "description": "CineFreak plugin for TestPlugins",
     "authors": [
