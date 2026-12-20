@@ -36,6 +36,80 @@
 
     // ------------------------------------------------------------------ config
 
+    // Bump on every shipped change: the details page shows it as a tag, so a
+    // screenshot tells us which bundle the app is actually running.
+    var BUILD = 17;
+
+    // What a caller should see when a step fails. The old code reported
+    // `e.stack`, which the deploy step minifies into something like
+    // "A@ async Le@" — a screenshotted error that names neither the step nor
+    // the reason. Always report the step and the message.
+    /** one retry is worth having: cinefreak.ch answers 500 now and then */
+    function pause(ms) {
+        return new Promise(function (r) {
+            if (typeof setTimeout === 'function') setTimeout(r, ms); else r();
+        });
+    }
+
+    /** the first line of an error body, for the log only */
+    function bodyHint(res) {
+        var b = String((res && (res.body || res.data)) || '');
+        if (!b) return '';
+        return b.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+    }
+
+    /** dodge a cache entry poisoned against one exact URL */
+    function buster(url, n) {
+        return url + (url.indexOf('?') === -1 ? '?' : '&') + 'ss=' + (n + 1);
+    }
+
+    /** the site's own sentences are long; a row is not */
+    function brief(text) {
+        var t = String(text || '')
+            .replace(/^\/+/, '')
+            .replace(/,?\s*open the (?:movie|episode|title)?\s*page on[^.]*\.?/i, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        return t.replace(/[.,;·]+$/, '');
+    }
+
+    function shortMsg(text) {
+        return String(text || '').replace(/https?:\/\/\S+/g, '')
+            .replace(/\s+for\s*$/i, '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    }
+
+    function errText(step, e) {
+        var msg = (e && (e.message || e.msg)) ? (e.message || e.msg) : String(e);
+        return step + ': ' + msg;
+    }
+
+    // A title from the URL slug, for when the page cannot be read at all
+    // (blocked, challenged, down). Better a rough name on a page you can still
+    // press Play on than a hard failure before anything is shown.
+    function slugTitle(url) {
+        var slug = String(url || '').replace(/[?#].*$/, '').replace(/\/+$/, '').split('/').pop() || '';
+        slug = slug.replace(/%(\w\w)/g, ' ').replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!slug) return '';
+        var noise = /^(full|movies?|download|downloads|hd|web|dl|webdl|web-dl|hindi|english|dubbed|dual|audio|movie|watch|online|free|series|season|episode|ep|cinefreak|480p|720p|1080p|2160p|4k|hevc|bluray|hdcam|hq|cam|rip)$/i;
+        var words = slug.split(' ').filter(function (w) { return w && !noise.test(w); });
+        if (!words.length) words = slug.split(' ');
+        var out = words.map(function (w) {
+            return /^(hd|fhd|uhd|4k|2k|8k|tv|uk|us|ii|iii|iv|vs)$/i.test(w) ? w.toUpperCase()
+                : w.charAt(0).toUpperCase() + w.slice(1);
+        }).join(' ');
+        var year = (slug.match(/\b(?:19|20)\d\d\b/) || [])[0];
+        if (year && out.indexOf(year) === -1) out += ' (' + year + ')';
+        return out;
+    }
+
+    function trace(msg) {
+        try {
+            if (typeof console !== 'undefined' && console && typeof console.log === 'function') {
+                console.log('[cinefreak] ' + msg);
+            }
+        } catch (e) { /* no console in this engine */ }
+    }
+
     var DEFAULT_SITE = 'https://cinefreak.ch';
     var UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ' +
         '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
@@ -158,9 +232,38 @@
         var hit = cache.get(key);
         if (hit && Date.now() - hit.at < CACHE_TTL) return hit.v;
 
-        var res = await requestGet(url, headers(referer));
-        if (res.status && res.status >= 400) throw new Error('HTTP ' + res.status + ' for ' + url);
-        if (!res.body) throw new Error('Empty response for ' + url);
+        // A WordPress 500 here is almost always a few seconds of origin trouble, so
+        // give it ~5 s in four steps. The last two go out with a cache-buster: a bad
+        // entry cached against the exact URL is the other way this fails.
+        var waits = [0, 600, 1500, 3000];
+        var res = null, status = 0;
+        for (var t = 0; t < waits.length; t++) {
+            if (waits[t]) await pause(waits[t]);
+            var target = t >= 2 ? buster(url, t) : url;
+            res = await requestGet(target, headers(referer));
+            status = res.status || 200;
+            if (status < 500 && status !== 429) break;
+            // the body is the only thing that says WHOSE 500 this is: their WordPress,
+            // their CDN, or a middlebox on the way. Worth one line in the log.
+            trace('b' + BUILD + ' HTTP ' + status + ' on try ' + (t + 1) + ' of ' + waits.length +
+                  (bodyHint(res) ? ' · ' + bodyHint(res) : ''));
+        }
+        // last resort: a different HTTP stack (the CLI bridge vs node's fetch)
+        if (status >= 400 && typeof fetch === 'function') {
+            try {
+                var f = await fetch(url, { headers: headers(referer), redirect: 'follow' });
+                if (f && f.status && f.status < 400) {
+                    var text = await f.text();
+                    if (text) { remember(key, text); return text; }
+                }
+                trace('b' + BUILD + ' fetch path said HTTP ' + (f && f.status));
+            } catch (e) { trace('b' + BUILD + ' fetch path threw ' + shortMsg(e && e.message)); }
+        }
+        if (status >= 400) {
+            throw new Error(status === 429 ? 'rate limited (429)'
+                : 'HTTP ' + status + ' after ' + waits.length + ' tries');
+        }
+        if (!res.body) throw new Error('empty reply');
 
         remember(key, res.body);
         return res.body;
@@ -192,6 +295,17 @@
 
     function tidy(s) {
         return String(s || '').replace(/\s+/g, ' ').trim();
+    }
+
+    /** resolve a relative URL against a base page, keeping that page's host */
+    function absTo(base, u) {
+        u = String(u || '').trim();
+        if (!u) return '';
+        if (/^https?:\/\//i.test(u)) return u;
+        if (/^\/\//.test(u)) return 'https:' + u;
+        var o = (/^https?:\/\/[^/]+/i.exec(base || '') || [''])[0];
+        if (!o) return abs(u);
+        return o + (u.charAt(0) === '/' ? u : '/' + u);
     }
 
     function abs(url) {
@@ -444,7 +558,7 @@
 
             cb({ success: true, data: home });
         } catch (e) {
-            cb({ success: false, errorCode: 'HOME_ERROR', message: (e && e.stack) || String(e) });
+            cb({ success: false, errorCode: 'HOME_ERROR', message: errText('home', e) });
         }
     }
 
@@ -513,7 +627,7 @@
 
             cb({ success: true, data: results });
         } catch (e) {
-            cb({ success: false, errorCode: 'SEARCH_ERROR', message: (e && e.stack) || String(e) });
+            cb({ success: false, errorCode: 'SEARCH_ERROR', message: errText('search', e) });
         }
     }
 
@@ -841,24 +955,48 @@
     // ------------------------------------------------------------------ load
 
     async function load(url, cb) {
+        var step = 'page';
         try {
             var pageUrl = cleanPageUrl(url);
-            var html = await fetchText(pageUrl);
-            var head = parseHeader(html);
-            var info = parseInfoBlock(html);
-            var series = isSeriesPage(html, pageUrl);
+            trace('b' + BUILD + ' load ' + pageUrl);
 
+            // A page that cannot be fetched is not a reason to fail the whole
+            // item: the title page still opens, and loadStreams gets its own
+            // attempt when Play is pressed.
+            var html = '', pageError = '';
+            try {
+                html = await fetchText(pageUrl);
+            } catch (e) {
+                pageError = shortMsg((e && e.message) || String(e));
+                trace('b' + BUILD + ' load page: ' + pageError);
+            }
+
+            step = 'header';
+            var head = html ? parseHeader(html) : {};
+            step = 'info';
+            var info = html ? parseInfoBlock(html) : {};
+            step = 'series';
+            var series = html ? isSeriesPage(html, pageUrl) : false;
+
+            step = 'tags';
             var description = info.plot || head.description || '';
             var tags = [];
             if (info.genres) tags = tags.concat(info.genres);
-            head.tags.forEach(function (t) { if (tags.indexOf(t) === -1) tags.push(t); });
+            (head.tags || []).forEach(function (t) { if (tags.indexOf(t) === -1) tags.push(t); });
             if (info.quality) tags.push(info.quality);
             if (info.language) tags.push(info.language);
 
+            step = 'title';
             // "Bigg Boss" -> "Bigg Boss (2026)" unless the year is already in the title
             var year = head.year || info.year;
             var title = head.title || head.sub || '';
             if (year && title && !new RegExp('\\b' + year + '\\b').test(title)) title += ' (' + year + ')';
+            // nothing readable on the page (blocked, challenged, gone) -> name it
+            // from the URL rather than throwing before anything is shown
+            if (!title) title = slugTitle(pageUrl);
+
+            var diagTags = ['Build ' + BUILD + (typeof solveCaptcha === 'function' ? ' · in-app check' : ' · no check')];
+            if (pageError) diagTags.push('Page: ' + pageError);
 
             var item = {
                 title: title,
@@ -873,12 +1011,9 @@
                 status: pageStatus(html, head.sub) || (series ? 'ongoing' : 'completed'),
                 contentRating: /class="[^"]*\bcf-age\b/i.test(html) ? '18+' : undefined,
                 isAdult: false,
-                // one tag that says whether this build can pass the site's check at
-                // all — the details page is the only place a plugin can tell the user
-                // (and a screenshot of it tells whoever maintains the plugin).
-                tags: tidyTags(tags.concat([
-                    typeof solveCaptcha === 'function' ? 'Player: in-app check' : 'Player: check unavailable'
-                ])).slice(0, 10),
+                // Diagnostics first, and never through tidyTags: it drops any tag
+                // that mentions the site, and every page-error string does.
+                tags: diagTags.concat(tidyTags(tags)).slice(0, 10),
                 // NB: playbackPolicy is display-only in SkyStream (it prints a
                 // badge next to the rating and hides it for "none"). It does
                 // NOT gate Playback – so it is left at the default.
@@ -948,14 +1083,16 @@
                 })];
             }
 
-            if (!item.title) throw new Error('Could not parse the title of ' + pageUrl);
+            step = 'recommendations';
+            if (!item.title) throw new Error('no title and no usable slug for ' + pageUrl);
 
             var recs = parseRecommendations(html, pageUrl);
             if (recs.length) item.recommendations = recs;
 
             cb({ success: true, data: new MultimediaItem(item) });
         } catch (e) {
-            cb({ success: false, errorCode: 'LOAD_ERROR', message: (e && e.stack) || String(e) });
+            trace('b' + BUILD + ' load failed ' + errText(step, e));
+            cb({ success: false, errorCode: 'LOAD_ERROR', message: errText(step, e) });
         }
     }
 
@@ -1040,14 +1177,19 @@
         return '';
     }
 
-    async function captchaToken(siteKey, pageUrl) {
+    async function captchaToken(siteKey, pageUrl, fresh) {
         if (!siteKey || typeof solveCaptcha !== 'function') return '';
-        var hit = tsTokens[siteKey];
-        if (hit && Date.now() < hit.until) return hit.token;
+        // A Turnstile token is minted for one page and spent by one request.
+        // Caching by site key alone made the second file page on a title reuse
+        // the first page's token, which the host answers with "This link has
+        // expired" — the exact message that looked like an unlock failure.
+        var cacheKey = siteKey + '|' + String(pageUrl || '');
+        var hit = tsTokens[cacheKey];
+        if (!fresh && hit && Date.now() < hit.until) return hit.token;
         var token;
         try { token = await solveCaptcha(siteKey, pageUrl); } catch (e) { return ''; }
         if (!token || typeof token !== 'string') return '';
-        tsTokens[siteKey] = { token: token, until: Date.now() + TS_TTL };
+        tsTokens[cacheKey] = { token: token, until: Date.now() + TS_TTL };
         return token;
     }
 
@@ -1215,41 +1357,57 @@
      * solveCaptcha; without it the host only serves the teaser, so nothing is
      * returned rather than a 60-second advert labelled "1080p".
      */
-    async function resolveFilePage(cand, referer) {
+    async function resolveFilePage(cand, referer, budget) {
         var fileUrl = cand.url;
         var res;
         try { res = await requestGet(fileUrl, headers(fileUrl)); } catch (e) { res = null; }
         if (!res || !res.body) return { err: 'file page' };
 
         var key = findTsKey(res.body);
-        var ts = await captchaToken(key, fileUrl);
-        if (!ts) return { err: typeof solveCaptcha === 'function' ? 'check failed' : 'no captcha API' };
+        var buttons = null, lastWhy = '';
 
-        var nonce = '';
-        try {
-            var nj = parseJson((await requestGet(fileUrl + '/n', headers(fileUrl))).body);
-            nonce = nj && nj.n ? String(nj.n) : '';
-        } catch (e) { /* the nonce is optional: unlock takes the token alone */ }
+        // A Turnstile token is single-use: if the host answers "expired" the
+        // token was already spent (a retried request, a second tab, the app's
+        // own probe). Solve a *fresh* one and post again before giving up.
+        for (var attempt = 0; attempt < 2 && !buttons; attempt++) {
+            // a second solve costs the viewer a real captcha: at most one per call
+            if (attempt > 0) {
+                if (!budget || !(budget.retries > 0)) break;
+                budget.retries -= 1;
+            }
+            var ts = await captchaToken(key, fileUrl, attempt > 0);
+            if (!ts) return { err: typeof solveCaptcha === 'function' ? 'check failed' : 'no captcha API' };
 
-        var out;
-        try {
-            out = await requestPost(fileUrl + '/unlock', {
-                'User-Agent': UA,
-                'Accept': 'application/json, text/plain, */*',
-                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'X-Requested-With': 'XMLHttpRequest',
-                'Origin': 'https://cinecloud.top',
-                'Referer': fileUrl
-            }, 'ts=' + encodeURIComponent(ts) + '&bc=' + encodeURIComponent(nonce));
-        } catch (e) { return { err: 'unlock' }; }
+            var nonce = '';
+            try {
+                var nj = parseJson((await requestGet(fileUrl + '/n', headers(fileUrl))).body);
+                nonce = nj && nj.n ? String(nj.n) : '';
+            } catch (e) { /* the nonce is optional: unlock takes the token alone */ }
 
-        var j = parseJson(out.body);
-        if (!j || j.ok !== true) {
-            var why = (j && (j.message || j.msg)) || ('unlock ' + (out.status || '?'));
-            return { err: '/' + String(why).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().slice(0, 46) };
+            var out;
+            try {
+                out = await requestPost(fileUrl + '/unlock', {
+                    'User-Agent': UA,
+                    'Accept': 'application/json, text/plain, */*',
+                    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Origin': 'https://cinecloud.top',
+                    'Referer': fileUrl
+                }, 'ts=' + encodeURIComponent(ts) + '&bc=' + encodeURIComponent(nonce));
+            } catch (e) { return { err: 'unlock' }; }
+
+            var j = parseJson(out.body);
+            if (j && j.ok === true) {
+                buttons = unlockButtons(j.html);
+                if (!buttons.length) return { err: 'no servers' };
+            } else {
+                lastWhy = (j && (j.message || j.msg)) || ('unlock ' + (out.status || '?'));
+                trace('b' + BUILD + ' unlock attempt ' + (attempt + 1) + ': ' + lastWhy);
+            }
         }
-        var buttons = unlockButtons(j.html);
-        if (!buttons.length) return { err: 'no servers' };
+        if (!buttons) {
+            return { err: '/' + String(lastWhy).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().slice(0, 46) };
+        }
 
         // Stream Online / Instant first: they are the playback servers
         var pick = null;
@@ -1259,9 +1417,9 @@
         pick = pick || buttons[0];
 
         var check = await probeMedia(pick.url, fileUrl);
-        if (!check) return { err: 'not a video' };
+        if (!check) return { err: 'served a page, not a video' };
         // a teaser is orders of magnitude smaller than the size on the row's label
-        if (check.size && cand.bytes && check.size * 8 < cand.bytes) return { err: 'teaser' };
+        if (check.size && cand.bytes && check.size * 8 < cand.bytes) return { err: 'teaser only, not the film' };
 
         return {
             stream: new StreamResult({
@@ -1278,11 +1436,77 @@
      * cannot pass the site's check (no solveCaptcha, a failed challenge, an upload
      * still being prepared …), in which case the caller falls back to §10.
      */
-    async function playerStreams(pageUrl, html, epId) {
+    // ------------------------------------------- the site's own DIRECT player (§16)
+    //
+    // The post also ships `DIRECT = {"m":"https://streambox.one/e/<id>"}` — the
+    // exact address the page opens when you press play on a "Stream Studio" title.
+    // Its own comments say that player "opens at once, paused, with its own play
+    // button; no card, no loader, no Turnstile", so this route needs no captcha at
+    // all: read the address, follow it, pull the media URL out of the player page
+    // and check it before offering it. On titles whose direct address is already a
+    // file this plays with no challenge whatsoever.
+
+    function findDirect(html) {
+        var m = /DIRECT\s*=\s*\{([^}]*)\}/.exec(html || '');
+        if (!m) return '';
+        var one = /"(?:m|movie|default)"\s*:\s*"([^"]+)"/.exec(m[1]);
+        var url = one ? one[1] : ((/"([^"]*https?:\/\/[^"]+)"/.exec(m[1]) || [])[1] || '');
+        return url ? abs(unescapeUrl(url)) : '';
+    }
+
+    function shortAddr(u) {
+        return String(u || '').replace(/^https?:\/\//, '').replace(/[?#].*$/, '').slice(0, 60);
+    }
+
+    /**
+     * The hub answers without its proof with a **shell playlist**: 900 six-second
+     * entries of exactly 56 400 bytes that hold no H.264 in them at all. A real
+     * VOD never has identical segment sizes, so two samples of the same length
+     * are proof enough that there is no film behind the address — and offering it
+     * would put a row in the list that "plays" nothing.
+     */
+    async function placeholderPlaylist(url) {
+        var text;
+        try { text = await fetchText(url); } catch (e) { return false; }
+        if (!/#EXTINF/i.test(text) || /#EXT-X-STREAM-INF/i.test(text)) return false;
+        var segs = String(text).split(/\r?\n/)
+            .map(function (l) { return l.trim(); })
+            .filter(function (l) { return l && l.charAt(0) !== '#'; });
+        if (segs.length < 3) return false;
+        var one = absTo(url, segs[0]), two = absTo(url, segs[Math.floor(segs.length / 2)]);
+        if (!one || !two) return false;
+        var size = async function (u) {
+            try { return sizeFrom(await http_get(u, { 'User-Agent': UA, Referer: url, Range: 'bytes=0-1' })); }
+            catch (e) { return 0; }
+        };
+        var a = await size(one), b = await size(two);
+        return a > 0 && a === b;
+    }
+
+    async function directStreams(pageUrl, html, diag) {
+        var note = function (why) { if (diag) diag.direct = why; return null; };
+        var addr = findDirect(html);
+        if (!addr) return note('');
+        var mediaUrl = /\.(m3u8|mp4|mkv|m4v|webm|mpd)(\?|$)/i.test(addr)
+            ? addr
+            : await mediaFromPlayer(addr, pageUrl, 1);      // the player page may carry it
+        if (!mediaUrl) return note('browser only · ' + shortAddr(addr));
+        if (/\.m3u8(\?|$)/i.test(mediaUrl) && await placeholderPlaylist(mediaUrl)) {
+            return note('browser only, shell here · ' + shortAddr(addr));
+        }
+        var check = await probeMedia(mediaUrl, addr);
+        if (!check) return note('browser only, not a file · ' + shortAddr(addr));
+        return [new StreamResult({ url: mediaUrl, source: 'StreamBox', headers: check.headers })];
+    }
+
+    // `diag` carries back the reason the site's own player yielded nothing: a
+    // bare null tells the user and the maintainer nothing.
+    async function playerStreams(pageUrl, html, epId, diag) {
+        var note = function (why) { if (diag) diag.reason = why; return null; };
         var key = findPlayKey(html);
-        if (!key) return null;
+        if (!key) return note('no play key on the page');
         var ep = playEp(html, epId);
-        if (!ep) return null;
+        if (!ep) return note('no episode id');
 
         var cacheKey = pageUrl + '|' + ep;
         var hit = playCache.get(cacheKey);
@@ -1292,25 +1516,30 @@
         var siteKey = findTsKey(html);
 
         var token = await captchaToken(siteKey, pageUrl);
-        if (!token) return null;
+        if (!token) return note('captcha for the player unavailable');
         var out = await playApiCall(api, ep, token);
         if (out.json && out.json.need === 'ts') {             // stale token: one fresh check
-            delete tsTokens[siteKey];
-            token = await captchaToken(siteKey, pageUrl);
-            if (!token) return null;
+            delete tsTokens[siteKey + '|' + pageUrl];
+            token = await captchaToken(siteKey, pageUrl, true);
+            if (!token) return note('captcha for the player unavailable');
             out = await playApiCall(api, ep, token);
         }
         var state = out.json || {};
-        if (state.state !== 'ready' || !state.url) return null;   // "uploading", "limited", "unavailable" …
+        // "uploading", "limited", "unavailable" …: the site's own answer is
+        // the most useful line a user can be shown
+        if (state.state !== 'ready' || !state.url) {
+            return note('player says ' + (state.state || ('HTTP ' + (out.status || '?'))) +
+                        (state.message ? ' (' + shortMsg(state.message) + ')' : ''));
+        }
 
         var playerUrl = unescapeUrl(state.url);
         var mediaUrl = /\.(m3u8|mp4|mkv|m4v|webm|mpd)(\?|$)/i.test(playerUrl)
             ? playerUrl
             : await mediaFromPlayer(playerUrl, pageUrl, 0);
-        if (!mediaUrl) return null;
+        if (!mediaUrl) return note('player page gave no media URL');
 
         var check = await probeMedia(mediaUrl, playerUrl);
-        if (!check) return null;                              // a page, not a video: never offer it
+        if (!check) return note('player URL is not a video');  // a page, not a video: never offer it
 
         var player = /streambox\.one/i.test(playerUrl) ? 'StreamBox'
             : (/vidzer\.me/i.test(playerUrl) ? 'CineFreak Player' : 'CineFreak');
@@ -1329,6 +1558,7 @@
     async function loadStreams(url, cb) {
         try {
             var pageUrl = cleanPageUrl(url);
+            trace('b' + BUILD + ' loadStreams ' + pageUrl);
             var html = await fetchText(pageUrl);
             var id = episodeIdFromUrl(url);
             var links = [];
@@ -1352,47 +1582,75 @@
 
             // 1. the file host, unlocked with the app's captcha token (§12): the only
             //    route that yields a real file, checked before it is offered
-            var made = [], why = '';
+            var made = [], notes = [];
+            // one extra captcha solve is allowed for the whole call, no more
+            var budget = { retries: 1 };
             var cands = fileCandidates(links);
+            if (!cands.length) notes.push('no file links on the page');
             for (var i = 0; i < cands.length && made.length < 2; i++) {
                 var got = null;
-                try { got = await resolveFilePage(cands[i], pageUrl); } catch (e) { got = { err: 'file host' }; }
+                try { got = await resolveFilePage(cands[i], pageUrl, budget); }
+                catch (e) { got = { err: (e && e.message) || 'file host' }; }
                 if (got && got.stream && !made.some(function (m) { return m.url === got.stream.url; })) {
                     made.push(got.stream);
                 }
-                else if (got && got.err && !why) why = got.err;
+                else if (got && got.err) {
+                    var said = brief(got.err);                 // dedupe on what is shown
+                    if (notes.indexOf(said) === -1) notes.push(said);
+                }
             }
 
-            // 2. the site's own player API, same token (§11)
+            // 2. the site's own DIRECT player: no captcha at all (§16). Its note is
+            //    the one a person can act on (open that address in a browser), so it
+            //    leads the fallback row instead of trailing behind captcha errors.
+            var directNote = '';
             if (!made.length) {
-                var played = null;
-                try { played = await playerStreams(pageUrl, html, id); } catch (e) { played = null; }
-                if (played && played.length) made = played;
-                else if (!why) why = 'player unavailable';
+                var direct = null, dDiag = {};
+                try { direct = await directStreams(pageUrl, html, dDiag); }
+                catch (e) { direct = null; dDiag.direct = (e && e.message) || 'threw'; }
+                if (direct && direct.length) made = direct;
+                else if (dDiag.direct) directNote = dDiag.direct;
             }
+
+            // 3. the site's own player API, same token (§11)
+            if (!made.length) {
+                var played = null, diag = {};
+                try { played = await playerStreams(pageUrl, html, id, diag); }
+                catch (e) { played = null; diag.reason = (e && e.message) || 'threw'; }
+                if (played && played.length) made = played;
+                else notes.push('site player: ' + (diag.reason || 'no streams'));
+            }
+
+            trace('b' + BUILD + ' links=' + links.length + ' candidates=' + cands.length +
+                  ' unlocked=' + made.length + (notes.length ? ' notes=' + notes.join(' · ') : ''));
 
             if (made.length) {
+                trace('b' + BUILD + ' serving ' + made.map(function (m) { return m.quality + ' ' + m.url; }).join(' | '));
                 cb({ success: true, data: made });
                 return;
             }
 
-            // 3. nothing could be unlocked: keep the page links, and lead with one row
-            //    that says why, so a screenshot of the player names the failing step
-            if (!links.length) {
-                links = [{ url: pageUrl, label: 'Open on CineFreak', kind: 'page' }];
-            }
-            var fallback = streamResults(links, pageUrl);
-            if (why) {
-                fallback.unshift(new StreamResult({
+            // 4. Nothing playable, so say so in ONE row.
+            //
+            //    The page's links are HTML, not media: handing them to the player
+            //    is what produced thirteen rows of "Not a video" / "Unplayable",
+            //    a wall that hides the one piece of information that matters. One
+            //    row, and its label is the reason.
+            // the browser advice first: it is the only line here a person can act on
+            var order = directNote ? [directNote].concat(notes.filter(function (n) { return n !== directNote; }))
+                : notes;
+            var why = order.join(' · ');
+            trace('b' + BUILD + ' nothing playable: ' + why);
+            cb({
+                success: true,
+                data: [new StreamResult({
                     url: pageUrl,
-                    source: 'CineFreak · ' + why,
+                    source: 'CineFreak b' + BUILD + ' · ' + (why || 'nothing to play').slice(0, 185),
                     headers: { 'Referer': site() + '/', 'User-Agent': UA }
-                }));
-            }
-
-            cb({ success: true, data: fallback });
+                })]
+            });
         } catch (e) {
-            cb({ success: false, errorCode: 'STREAM_ERROR', message: (e && e.stack) || String(e) });
+            cb({ success: false, errorCode: 'STREAM_ERROR', message: errText('streams', e) });
         }
     }
 
