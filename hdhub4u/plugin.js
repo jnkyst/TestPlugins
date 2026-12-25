@@ -1342,6 +1342,7 @@ var FILE_HOST = /^https?:\/\/(?:www\.)?hubdrive\.[a-z]+\/(?:file|packs)\//i;
 var PACK_HOST = /^https?:\/\/(?:www\.)?hubdrive\.[a-z]+\/packs\//i;
 var DRIVE_HOST = /^https?:\/\/(?:www\.)?hubcloud\.[a-z]+\/drive\//i;
 var GENERATE_HOST = /^https?:\/\/gamerxyt\.com\/hubcloud\.php\?/i;
+var BOX_HOST = /^https?:\/\/(?:www\.)?hubcloud\.[a-z]+\/box\//i;
 
 // Download-only hosts this version recognises but cannot resolve.
 var BLOCKED_HOST =
@@ -2794,10 +2795,17 @@ async function nextFromHubDrive(url) {
 var html = await get(url);
 var buttons = pageButtons(html, url);
 
+// The drive door is followed first: when a page still carries one it
+// hands out the whole ladder. The box door is the newer form and is
+// only used when no drive link is left.
 for (var i = 0; i < buttons.length; i++) {
 if (DRIVE_HOST.test(buttons[i].url) || GENERATE_HOST.test(buttons[i].url)) {
 return buttons[i].url;
 }
+}
+
+for (var b = 0; b < buttons.length; b++) {
+if (BOX_HOST.test(buttons[b].url)) return buttons[b].url;
 }
 
 var r2 = extractR2(html);
@@ -3115,6 +3123,44 @@ reportError('Pixel mirror skipped: ' + String(error));
 streams.sort(function (a, b) {
 return serverRank(a.source) - serverRank(b.source);
 });
+
+return streams;
+}
+
+// hubcloud.*/box/<id> is the door HubDrive's file page hands out now:
+// the page itself carries no file, only "Generate Direct Download
+// Link". That link signs a token into its own query, and the page it
+// returns holds the presigned R2 file plus the Pixel mirror.
+function boxTokenUrl(html, page) {
+var anchors = String(html || '').match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+
+for (var i = 0; i < anchors.length; i++) {
+var href = pageUrl(attr((anchors[i].match(/^<a\b[^>]*>/i) || [])[0], 'href'), page);
+
+if (href && /[?&]t=/.test(href) && BOX_HOST.test(href)) return href;
+}
+
+return '';
+}
+
+async function resolveBox(url, quality) {
+var html = await get(url, { Referer: origin() + '/' });
+
+if (!extractR2(html).length) {
+var token = boxTokenUrl(html, url);
+
+if (!token) throw new Error('HubCloud box page has no download link');
+
+var signed = await get(token, { Referer: url });
+
+if (extractR2(signed).length || /download/i.test(signed)) html = signed;
+}
+
+var streams = await serversFromGenerated(html, null, quality, function () {
+return Promise.resolve(html);
+});
+
+if (!streams.length) throw new Error('HubCloud box page has no download server');
 
 return streams;
 }
@@ -3602,6 +3648,10 @@ var next = await nextFromHubDrive(url);
 if (next) return resolveStreams(next, quality, depth + 1);
 
 return resolveHubCloud(url, quality);
+}
+
+if (BOX_HOST.test(url)) {
+return resolveBox(url, quality);
 }
 
 if (DRIVE_HOST.test(url)) {
@@ -4132,6 +4182,32 @@ stream.source = String(stream.source || '').replace(/^Play4u/, 'PlayDrive');
 
 return stream;
 });
+}
+
+// A presigned R2 link can be a stale placeholder that several buttons
+// share, and it answers 403 NotEntitled instead of bytes. One small
+// range request per R2 row tells a real file from that, so a dead link
+// is never listed as a stream.
+var r2Rows = selected.filter(function (stream) {
+return /r2\.cloudflarestorage\.com/i.test(String(stream.url || ''));
+});
+
+if (r2Rows.length) {
+var r2Alive = await Promise.all(
+r2Rows.map(function (stream) { return fileIsPlayable(stream.url); })
+);
+var dropped = 0;
+
+selected = selected.filter(function (stream) {
+var at = r2Rows.indexOf(stream);
+
+if (at === -1 || r2Alive[at]) return true;
+
+dropped++;
+return false;
+});
+
+if (dropped) log('streams: dropped ' + dropped + ' dead R2 link(s)');
 }
 
 var streams = selected.map(function (stream) {
