@@ -5,8 +5,49 @@
 (function () {
   'use strict';
 
-  function base() {
-    return String(manifest.baseUrl || '').replace(/\/+$/, '');
+  // Refresh the 4KHDHub domain from the public domain list. The manifest
+  // remains the fallback if the list is unavailable or invalid.
+  var domainListUrl = 'https://raw.githubusercontent.com/phisher98/Utils/main/domains.json';
+  var currentBase = String(manifest.baseUrl || '').replace(/\/+$/, '');
+  var lastDomainCheck = 0;
+  var domainRequest = null;
+  var domainRefreshMs = 30 * 60 * 1000;
+
+  function base() { return currentBase; }
+
+  async function refreshDomain() {
+    if (lastDomainCheck && Date.now() - lastDomainCheck < domainRefreshMs) return;
+    if (domainRequest) return domainRequest;
+    domainRequest = (async function () {
+      try {
+        var response = await http_get(domainListUrl, {
+          'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'
+        });
+        var status = response && (response.statusCode || response.status || response.code);
+        if (!response || (status && (status < 200 || status >= 300))) {
+          throw new Error('Domain list HTTP ' + status);
+        }
+        var data = JSON.parse(String(response.body || ''));
+        var value = String(data['4khdhub'] || '').trim().replace(/\/+$/, '');
+        // Accept an HTTPS site origin only; never execute remote code.
+        if (!/^https:\/\/(?:www\.)?4khdhub\.[a-z0-9-]+(?:\.[a-z0-9-]+)*$/i.test(value)) {
+          throw new Error('Invalid 4khdhub origin');
+        }
+        currentBase = value;
+      } catch (error) {
+        console.error('4KHDHub domain refresh failed; using configured or last known domain: ' + String(error));
+      } finally {
+        lastDomainCheck = Date.now();
+      }
+    })();
+    try { await domainRequest; } finally { domainRequest = null; }
+  }
+
+  function migratePostUrl(url) {
+    return String(url || '').replace(
+      /^https?:\/\/(?:www\.)?4khdhub\.[a-z0-9.-]+(?=\/|$)/i,
+      base()
+    );
   }
 
   function decode(value) {
@@ -339,8 +380,20 @@
     } catch (error) { fail(callback, error); }
   }
 
-  globalThis.getHome = getHome;
-  globalThis.search = search;
-  globalThis.load = load;
-  globalThis.loadStreams = loadStreams;
+  globalThis.getHome = async function (callback) {
+    await refreshDomain();
+    return getHome(callback);
+  };
+  globalThis.search = async function (query, page, callback) {
+    await refreshDomain();
+    return search(query, page, callback);
+  };
+  globalThis.load = async function (url, callback) {
+    await refreshDomain();
+    return load(migratePostUrl(url), callback);
+  };
+  globalThis.loadStreams = async function (url, callback) {
+    await refreshDomain();
+    return loadStreams(migratePostUrl(url), callback);
+  };
 })();
