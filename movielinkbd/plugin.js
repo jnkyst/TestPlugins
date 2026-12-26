@@ -1837,12 +1837,12 @@ return match ? match[1].replace(/\s+/g, ' ').toUpperCase() : '';
 function sourcePriority(stream) {
 var label = String(stream.source || '');
 
-if (/^MovieLink Online\s*\(MP4\b/i.test(label)) return -2;
-if (/^MovieLink Online\s*\(HLS\b/i.test(label)) return -1;
 if (/^FSL Server\b/i.test(label)) return 0;
 if (/^V-Cloud \/ Direct\b/i.test(label) || /^G-Direct\b/i.test(label) || /^Direct\b/i.test(label)) return 1;
 if (/Pixel\s*Server/i.test(label)) return 3;
 if (/^V-Drive\b/i.test(label)) return 4;
+if (/^MovieLink Online\s*\(MP4\b/i.test(label)) return 5;
+if (/^MovieLink Online\s*\(HLS\b/i.test(label)) return 6;
 
 return 2;
 }
@@ -2395,7 +2395,10 @@ addStream(
 link,
 mediaSource + ' (' + linkQuality + (streamSize ? ' · ' + streamSize : '') + ')',
 linkQuality,
-{ Referer: page }
+{
+'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+'Referer': page
+}
 );
 } else if (/^https:\/\/(?:www\.)?vcloud\.beer\//i.test(page) &&
 /^https:\/\/pixeldrain\.dev\/u\/[A-Za-z0-9]+\/?(?:[?#].*)?$/i.test(link)) {
@@ -2458,6 +2461,13 @@ var validLinks = episodeLinks.filter(function (entry) {
 return entry && (nextHost(entry.url) || isVDrive(entry.url) || isFilePage(entry.url));
 });
 
+// Exclude 480P upfront so we never spend HTTP round-trips resolving links that will be discarded
+if (validLinks.some(function (entry) { return String(entry.quality || '').toUpperCase() !== '480P'; })) {
+validLinks = validLinks.filter(function (entry) {
+return String(entry.quality || '').toUpperCase() !== '480P';
+});
+}
+
 // Remove secondary mirrors before limiting, so they do not crowd out
 // different qualities. Reserve one slot per quality before filling the rest.
 if (validLinks.some(function (entry) { return isHubCloud(entry.url); })) {
@@ -2516,8 +2526,8 @@ console.error('GDFlix fallback failed: ' + String(error));
 }
 }
 
-// Also check embedded watch player for online streams if available on the post
-if (isSourcePage(url)) {
+// Also check embedded watch player for online streams if available on the post (only when no direct FSL/file streams found)
+if (!found.length && isSourcePage(url)) {
 try {
 var sourceHtml = await get(url);
 var online = await resolveOnlineStreams(url, sourceHtml, targetEpisodeNum);
