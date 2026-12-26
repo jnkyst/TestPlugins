@@ -6,8 +6,7 @@
 (function () {
     'use strict';
 
-    // plugin.json -> baseUrl is the ONLY domain setting. Do not add a
-    // hardcoded mirror here; SkyStream injects that value as manifest.baseUrl.
+    // The manifest baseUrl is the fallback when the domain directory is unavailable.
     function base() {
         var configured = typeof manifest !== 'undefined'
             ? String(manifest.baseUrl || '').trim()
@@ -49,7 +48,7 @@
         if (knownHosts.indexOf(host) >= 0) return true;
 
         // Any VegaMovies content domain, whichever mirror is active now.
-        return /(?:^|\.)vegamovies\.[a-z0-9.-]+$/i.test(host);
+        return /(?:^|\.)vegamovie[sz]\.[a-z0-9.-]+$/i.test(host);
     }
 
     function decode(value) {
@@ -98,7 +97,7 @@
         // Saved VegaMovies links (old mirror domain, or the portal host) are
         // re-pointed at the resolved content host. Links on other hosts are
         // left untouched so episode payloads keep working after a rotation.
-        if (isKnownHost(value) && value.indexOf(root) !== 0) {
+        if (isKnownHost(value) && hostOf(value) !== hostOf(root)) {
             return value.replace(/^https?:\/\/[^/]+/i, root);
         }
 
@@ -137,8 +136,7 @@
     var SITE_TTL = 10 * 60 * 1000;
 
     function siteRoot() {
-        var fresh = siteCache.root && Date.now() - siteCache.at < SITE_TTL;
-        return fresh ? siteCache.root : base();
+        return siteCache.root || base();
     }
 
     function setSiteRoot(url) {
@@ -273,10 +271,73 @@
         }
     }
 
+    // Read the VegaMovies entry from the maintained domain directory. The
+    // file URL is fixed; the catalogue origin is not. Cache successful reads
+    // for ten minutes and fall back to the manifest on malformed/unavailable
+    // data. Do not visit arbitrary URLs or execute scripts from the JSON.
+    var DOMAIN_DIRECTORY = 'https://raw.githubusercontent.com/phisher98/Utils/main/domains.json';
+    var DOMAIN_API = 'https://api.github.com/repos/phisher98/Utils/contents/domains.json';
+    var sitePending = null;
+    var directoryRetryAt = 0;
+    var DIRECTORY_RETRY_DELAY = 60 * 1000;
+
+    function directoryOrigin(value) {
+        if (typeof value !== 'string') return '';
+        var match = value.trim().match(/^https:\/\/([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\/?$/i);
+        if (!match || !/[a-z]/i.test(match[1].split('.').pop())) return '';
+        return 'https://' + match[1].toLowerCase();
+    }
+
+    async function readDirectory(url, accept) {
+        var response = await safeGet(url, { 'Accept': accept, 'User-Agent': 'SkyStream-VegaMovies' });
+        if (!response || (response.status && (response.status < 200 || response.status >= 300))) {
+            throw new Error('Domain directory HTTP ' + (response && response.status));
+        }
+        var data = JSON.parse(String(response.body || ''));
+        // GitHub's contents API may return either raw JSON or a Base64 envelope.
+        if (data && data.encoding === 'base64' && typeof data.content === 'string') {
+            data = JSON.parse(base64Decode(data.content.replace(/\s+/g, '')));
+        }
+        var root = directoryOrigin(data && data.vegamovies);
+        if (!root) throw new Error('Invalid vegamovies domain in directory');
+        return root;
+    }
+
+    function lookupDirectory() {
+        // First valid result wins; a failure from either endpoint must not
+        // prevent the other from succeeding.
+        var calls = [
+            readDirectory(DOMAIN_DIRECTORY, 'application/json'),
+            readDirectory(DOMAIN_API, 'application/vnd.github.raw+json')
+        ];
+        return new Promise(function (resolve, reject) {
+            var failures = 0;
+            calls.forEach(function (call) {
+                call.then(resolve, function () {
+                    failures++;
+                    if (failures === calls.length) reject(new Error('Both directory endpoints failed'));
+                });
+            });
+        });
+    }
+
     async function ensureSite() {
         if (siteCache.root && Date.now() - siteCache.at < SITE_TTL) return siteCache.root;
-        var root = await resolveContentRoot();
-        return root || base();
+        if (sitePending) return sitePending;
+        if (Date.now() < directoryRetryAt) return siteCache.root || base();
+        sitePending = (async function () {
+            try {
+                var root = await withTimeout(lookupDirectory(), 8000, 'Domain directory request timed out');
+                directoryRetryAt = 0;
+                return setSiteRoot(root);
+            } catch (error) {
+                directoryRetryAt = Date.now() + DIRECTORY_RETRY_DELAY;
+                console.warn('VegaMovies domain lookup unavailable; using last known or manifest domain.');
+                return siteCache.root || base();
+            }
+        })();
+        try { return await sitePending; }
+        finally { sitePending = null; }
     }
 
     function directImageUrl(rawUrl) {
@@ -644,7 +705,7 @@
         if (!/^https?:\/\//i.test(link)) return '';
 
         var host = hostOf(link);
-        if (!/vegamovies|vglist|vegadrive/i.test(host) && !isKnownHost(host)) return '';
+        if (!/vegamovie[sz]|vglist/i.test(host) && !isKnownHost(link)) return '';
 
         link = absolute(link).split('#')[0].split('?')[0];
 
@@ -887,7 +948,7 @@
 
                 // Every index page is still read so the episode list stays
                 // complete; the host restriction is applied in loadStreams.
-                if (!/v\s*-?\s*cloud|g\s*-?\s*direct|batch\s*\/\s*zip|download\s*now|episode\s*links/i.test(label)) return;
+                if (!/v\s*-?\s*cloud|g\s*-?\s*direct|batch\s*\/\s*zip|download\s*now|episode\s*links|single\s+episodes?/i.test(label)) return;
                 if (!groups.some(function (g) { return g.url === link; })) groups.push({ url: link, season: season, quality: q[1].toUpperCase(), start: range ? Number(range[1]) : 0, end: range ? Number(range[2]) : 0 });
             });
         });
