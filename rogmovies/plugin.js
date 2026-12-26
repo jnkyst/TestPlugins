@@ -6,74 +6,43 @@
 (function () {
   'use strict';
 
-  // The manifest points to the directory, not the movie site itself.
+  // The GitHub JSON supplies the current origin; manifest.baseUrl is a fallback.
+  var domainsUrl = 'https://raw.githubusercontent.com/phisher98/Utils/main/domains.json';
   var siteBase = '';
-  var siteDirectory = '';
   var siteExpiresAt = 0;
   var siteLookup = null;
 
-  function directoryBase() {
-    if (typeof manifest === 'undefined' || !manifest.baseUrl) {
-      throw new Error('Set the directory baseUrl in plugin.json');
-    }
-    var value = String(manifest.baseUrl).trim().replace(/\/+$/, '');
-    if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(value)) {
-      throw new Error('Directory baseUrl must be an HTTPS origin');
-    }
-    return value;
+  function siteOrigin(url) {
+    var match = String(url || '').trim().match(
+      /^(https:\/\/(?:www\.)?rogmovies\.[a-z0-9-]+(?:\.[a-z0-9-]+)*)(?:\/)?$/i
+    );
+    return match ? match[1] : '';
   }
 
   function base() {
-    if (!siteBase) throw new Error('RogMovies directory has not been resolved');
+    if (!siteBase) throw new Error('RogMovies domain has not been resolved');
     return siteBase;
   }
 
-  function siteOrigin(url) {
-    var m = String(url || '').match(/^(https:\/\/(?:www\.)?rogmovies\.[a-z0-9.-]+(?::\d+)?)(?:[\/?#]|$)/i);
-    return m ? m[1].replace(/\/+$/, '') : '';
-  }
-
   async function ensureSite() {
-    var directory = directoryBase();
-    if (siteBase && siteDirectory === directory && Date.now() < siteExpiresAt) return siteBase;
-    if (siteLookup && siteDirectory === directory) return siteLookup;
-    siteDirectory = directory;
+    if (siteBase && Date.now() < siteExpiresAt) return siteBase;
+    if (siteLookup) return siteLookup;
     siteLookup = (async function () {
-      var html = await get(directory + '/');
-      var anchors = html.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
-      var link = '';
-      for (var i = 0; i < anchors.length; i++) {
-        var opening = (anchors[i].match(/^<a\b[^>]*>/i) || [])[0] || '';
-        if (/bollywood\s+movies/i.test(text(anchors[i]) + ' ' + attr(opening, 'title'))) {
-          link = pageUrl(attr(opening, 'href'), directory + '/');
-          break;
-        }
+      var fallback = siteOrigin(typeof manifest !== 'undefined' ? manifest.baseUrl : '');
+      try {
+        var domains = JSON.parse(await get(domainsUrl));
+        var current = domains && typeof domains.rogmovies === 'string' ? siteOrigin(domains.rogmovies) : '';
+        if (!current) throw new Error('Missing or invalid rogmovies URL');
+        siteBase = current;
+        siteExpiresAt = Date.now() + 5 * 60 * 1000;
+      } catch (error) {
+        // Keep the last known valid origin, or use the configured fallback.
+        if (!siteBase && !fallback) throw new Error('RogMovies domain lookup failed and manifest baseUrl is invalid');
+        siteBase = siteBase || fallback;
+        siteExpiresAt = Date.now() + 60 * 1000;
+        console.error('RogMovies domain lookup failed; using fallback: ' + String(error));
       }
-      if (!link) throw new Error('Bollywood Movies section not found in directory');
-      var target = siteOrigin(link);
-      if (!target) {
-        // Only follow the directory's own redirect page; do not follow arbitrary sites.
-        if (link.indexOf(directory + '/') !== 0) throw new Error('Unexpected Bollywood section host');
-        var redirectHtml = await get(link);
-        var metas = redirectHtml.match(/<meta\b[^>]*>/gi) || [];
-        for (var j = 0; j < metas.length && !target; j++) {
-          if (/^refresh$/i.test(attr(metas[j], 'http-equiv'))) {
-            var refresh = attr(metas[j], 'content').match(/(?:^|;)\s*url\s*=\s*["']?([^"';\s]+)/i);
-            if (refresh) target = siteOrigin(refresh[1]);
-          }
-        }
-        if (!target) {
-          var redirectAnchors = redirectHtml.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
-          for (var k = 0; k < redirectAnchors.length && !target; k++) {
-            var tag = (redirectAnchors[k].match(/^<a\b[^>]*>/i) || [])[0] || '';
-            if (/click\s+here|redirect/i.test(text(redirectAnchors[k]))) target = siteOrigin(attr(tag, 'href'));
-          }
-        }
-      }
-      if (!target) throw new Error('Could not discover RogMovies URL from Bollywood Movies section');
-      siteBase = target;
-      siteExpiresAt = Date.now() + 5 * 60 * 1000;
-      return target;
+      return siteBase;
     })();
     try { return await siteLookup; }
     finally { siteLookup = null; }
@@ -503,7 +472,7 @@
           // When the site offers a season file without individual episode
           // headings, keep the season file as one item, not fake episodes.
           var hasHost = extractLinks(page.html, page.group.url).some(function (link) {
-            return /^https:\/\/(?:www\.)?vcloud\.(?:beer|my)\//i.test(link) || isVDrive(link);
+            return /^https:\/\/(?:www\.)?vcloud\.(?:beer|my)\//i.test(link) || isVDrive(link) || isHubCloud(link);
           });
           var pageTitle = text((page.html.match(/<title\b[^>]*>[\s\S]*?<\/title\s*>/i) || [])[0] || '');
           if (hasHost && /\b(?:season\s*\d+|s0*\d+)\b/i.test(pageTitle)) seasonFiles.push(page.group);
@@ -513,7 +482,7 @@
       episodeHeads.forEach(function (ep, i) {
         var end = i + 1 < episodeHeads.length ? episodeHeads[i + 1].start : page.html.length;
         var links = extractLinks(page.html.slice(ep.end, end), page.group.url).filter(function (url) {
-          return /^https:\/\/(?:www\.)?vcloud\.(?:beer|my)\//i.test(url) || isVDrive(url);
+          return /^https:\/\/(?:www\.)?vcloud\.(?:beer|my)\//i.test(url) || isVDrive(url) || isHubCloud(url);
         });
         add(page.group, ep.first, ep.last, links);
       });
@@ -763,6 +732,11 @@
     return source + ' (' + quality + (size ? ' · ' + size : '') + ')';
   }
 
+  // HubCloud is a separate, lower-priority fallback; accept only its file pages.
+  function isHubCloud(url) {
+    return /^https:\/\/hubcloud\.mov\/box\/[A-Za-z0-9_-]+\/?(?:\?[^#]*)?$/i.test(String(url || ''));
+  }
+
   // Vega Drive share pages require a session and prepare a short-lived URL.
   function isVDrive(url) {
     return /^https:\/\/one\.vegadrive\.(?:me|app)\/s\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
@@ -867,7 +841,7 @@
         });
       }
 
-      if (!isSourcePage(url) && !nextHost(url) && !isVDrive(url)) {
+      if (!isSourcePage(url) && !nextHost(url) && !isVDrive(url) && !isHubCloud(url)) {
         throw new Error('Unsupported page URL');
       }
 
@@ -876,6 +850,12 @@
       var found = [];
       var failures = 0;
       var vdriveCandidates = [];
+      var hubCandidates = [];
+      function addHub(url, quality) {
+        if (isHubCloud(url) && !hubCandidates.some(function (item) { return item.url === url; })) {
+          hubCandidates.push({url:url, quality:quality || 'Auto'});
+        }
+      }
 
       async function scan(page, depth, quality, inheritedSize) {
         if (seenPages[page] || depth > 3) {
@@ -960,6 +940,8 @@
                      /^https:\/\/pixeldrain\.dev\/u\/[A-Za-z0-9]+\/?(?:[?#].*)?$/i.test(link)) {
             var pixelId = link.match(/^https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)/i)[1];
             if (pixelCandidates.indexOf(pixelId) < 0) pixelCandidates.push(pixelId);
+          } else if (isHubCloud(link)) {
+            addHub(link, quality);
           } else if (isVDrive(link) && vdriveButtons.indexOf(link) >= 0) {
             if (!vdriveCandidates.some(function (entry) { return entry.url === link; })) {
               vdriveCandidates.push({ url: link, quality: quality });
@@ -1010,21 +992,24 @@
           .filter(function (entry) {
             return (
               entry &&
-              (nextHost(entry.url) || isVDrive(entry.url))
+              (nextHost(entry.url) || isVDrive(entry.url) || isHubCloud(entry.url))
             );
           })
           .slice(0, 8);
 
         validLinks.forEach(function (entry) {
           if (isVDrive(entry.url)) vdriveCandidates.push(entry);
+          if (isHubCloud(entry.url)) addHub(entry.url, entry.quality);
         });
         await Promise.all(
-          validLinks.filter(function (entry) { return !isVDrive(entry.url); }).map(function (entry) {
+          validLinks.filter(function (entry) { return !isVDrive(entry.url) && !isHubCloud(entry.url); }).map(function (entry) {
             return scan(entry.url, 0, String(entry.quality || 'Auto'));
           })
         );
       } else if (isVDrive(url)) {
         vdriveCandidates.push({ url: url, quality: 'Auto' });
+      } else if (isHubCloud(url)) {
+        addHub(url, 'Auto');
       } else {
         await scan(url, 0, 'Auto');
       }
@@ -1049,6 +1034,59 @@
         }
       }
 
+      // HubCloud is consulted only if neither V-Cloud nor V-Drive resolved.
+      if (!found.some(function (stream) { return qualityRank(stream) !== 480; }) && hubCandidates.length) {
+        await Promise.all(hubCandidates.slice(0, 8).map(async function (entry) {
+          try {
+            var page = entry.url;
+            var body = await get(page);
+            var quality = qualityFrom(body, String(entry.quality || 'Auto'));
+            var size = vcloudSize(body);
+            var anchors = body.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+            var generate = '';
+            anchors.some(function (anchor) {
+              if (!/generate\s+direct\s+download\s+link/i.test(text(anchor))) return false;
+              var tag = (anchor.match(/^<a\b[^>]*>/i) || [])[0] || '';
+              var link = pageUrl(attr(tag, 'href'), page);
+              var originalPath = page.split('?')[0].replace(/\/$/, '');
+              if (isHubCloud(link) && link.split('?')[0].replace(/\/$/, '') === originalPath && link.indexOf('?') >= 0) {
+                generate = link;
+                return true;
+              }
+              return false;
+            });
+            if (generate) { page = generate; body = await get(generate); }
+            anchors = body.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+            var pixelIds = [];
+            anchors.forEach(function (anchor) {
+              var label = text(anchor);
+              var tag = (anchor.match(/^<a\b[^>]*>/i) || [])[0] || '';
+              var link = pageUrl(attr(tag, 'href'), page);
+              // Only an FSL-labeled known media host; never emit landing pages.
+              if (/\bFSL(?:v\d+)?\b/i.test(label) && /^https:\/\/(?:[a-z0-9-]+\.)*r2\.(?:cloudflarestorage\.com|dev)\//i.test(link) && !seenStreams[link]) {
+                seenStreams[link] = true;
+                found.push(new StreamResult({url:link, source:streamLabel('HubCloud / FSL Server', quality, size), quality:quality, headers:{Referer:page}}));
+              }
+              var pix = link.match(/^https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)\/?(?:[?#].*)?$/i);
+              if (/PixelServer/i.test(label) && pix && pixelIds.indexOf(pix[1]) < 0) pixelIds.push(pix[1]);
+            });
+            await Promise.all(pixelIds.slice(0, 4).map(async function (id) {
+              try {
+                var res = await http_get('https://pixeldrain.dev/api/file/' + id + '/info', {'Accept':'application/json','User-Agent':'Mozilla/5.0'});
+                if (!res || res.status < 200 || res.status >= 300) return;
+                var info = JSON.parse(String(res.body || ''));
+                if (!info || info.success !== true || info.can_download === false || !/^video\//i.test(String(info.mime_type || ''))) return;
+                var link = 'https://pixeldrain.dev/api/file/' + id;
+                if (!seenStreams[link]) { seenStreams[link] = true; found.push(new StreamResult({url:link, source:streamLabel('HubCloud / PixelServer', quality, sizeFromBytes(info.size) || size), quality:quality})); }
+              } catch (error) { console.error('HubCloud PixelServer check failed: ' + String(error)); }
+            }));
+          } catch (error) {
+            failures++;
+            console.error('HubCloud fallback failed: ' + String(error));
+          }
+        }));
+      }
+
       if (!found.length && failures) {
         return callback({
           success: false,
@@ -1068,6 +1106,7 @@
           // FSL first, then PixelServer, other direct links, then V-Drive.
           function sourceRank(stream) {
             var name = String(stream.source || '');
+            if (/^HubCloud\b/i.test(name)) return /FSL Server/i.test(name) ? 4 : 5;
             if (/^V-Drive\b/i.test(name)) return 3;
             if (/FSL Server/i.test(name)) return 0;
             if (/PixelServer/i.test(name)) return 1;
