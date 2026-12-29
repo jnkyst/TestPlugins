@@ -299,9 +299,14 @@
     var page = await fetchCached(decode(generator[0]));
     var anchors = page.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
     var results = [], pixels = [];
+    // Some pages replace the PixelServer 2 placeholder with this exact
+    // JavaScript assignment. Read the constrained URL; do not run scripts.
+    var pixelAssignment = /\b(?:var|let|const)\s+pxl\s*=\s*["'](https:\/\/pixeldrain\.dev\/u\/[A-Za-z0-9]+\/?)["']\s*;?/i.exec(page);
+    var pixelRewrite = /document\.getElementById\s*\(\s*["']pxl-1["']\s*\)\s*\.href\s*=\s*pxl\s*;?/i.test(page);
     anchors.forEach(function (anchor) {
       var tag = (anchor.match(/^<a\b[^>]*>/i) || [])[0] || '';
       var href = attr(tag, 'href'), label = text(anchor);
+      if (pixelAssignment && pixelRewrite && attr(tag, 'id') === 'pxl-1') href = pixelAssignment[1];
       var pixel = href.match(/^https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)\/?(?:\?.*)?$/i);
       if (pixel && /pixel/i.test(label)) { pixels.push(pixel[1]); return; }
       if (!/^https:\/\/[a-z0-9-]+\.r2\.cloudflarestorage\.com\//i.test(href)) return;
