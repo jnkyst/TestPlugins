@@ -37,14 +37,198 @@
 *   m4ulinks.* and nexdrive/vcloud/fastdl/vegadrive are kept working.
 * - Post pages no longer publish og:image, so the poster is taken
 *   from the first TMDB / Amazon / YouTube image in the article.
+*
+* Dynamic domain
+* --------------
+* The site moves to a new subdomain every few weeks (new3 -> new4 ->
+* ... -> new8 -> ...). Instead of editing plugin.json each time, the
+* provider reads the community-maintained domain list from
+* https://github.com/phisher98/Utils/blob/main/domains.json and uses
+* its "moviesdrive" entry as the site origin:
+*
+*   { "moviesdrive": "https://new8.moviesdrive.cyou", ... }
+*
+* manifest.baseUrl stays as the offline fallback: if GitHub / jsDelivr
+* cannot be reached, or the listed domain does not answer, the bundled
+* URL is used instead. Changing baseUrl in plugin.json is therefore
+* only needed for devices that cannot reach the domain list at all.
 */
 
 (function () {
 'use strict';
 
-function base() {
+// ── Dynamic domain resolution ──────────────────────────────────
+// Every request goes through base(), so once the origin is resolved
+// the whole provider (home, search, load, streams) follows it.
+var DOMAIN_LIST = {
+key: 'moviesdrive',
+// raw.githubusercontent first, jsDelivr mirror second.
+urls: [
+'https://raw.githubusercontent.com/phisher98/Utils/main/domains.json',
+'https://cdn.jsdelivr.net/gh/phisher98/Utils@main/domains.json'
+]
+};
+
+// A full desktop UA is required by some download hosts (GDFliX
+// answers 429 to a bare "Mozilla/5.0").
+var DESKTOP_UA =
+'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+'(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+// Diagnostics are silent by default. SkyStream's test runner prints
+// every console call as a "[JS LOG]" / "[JS ERROR]" line, so a healthy
+// run looked like it was complaining ("MoviesDrive origin: ...").
+// Real failures still reach the user through the callback
+// (success:false + message), so nothing is swallowed.
+// Set DEBUG to true while developing to see resolver / host notes.
+var DEBUG = false;
+
+function note(message) {
+if (!DEBUG) return;
+if (typeof console !== 'undefined' && console && typeof console.log === 'function') {
+console.log('[MoviesDrive] ' + String(message));
+}
+}
+
+var activeBase = '';    // resolved origin, '' until known
+var baseRequest = null; // de-duplicates concurrent lookups
+
+function manifestBase() {
 return String(manifest.baseUrl || '').replace(/\/+$/, '');
 }
+
+function base() {
+return activeBase || manifestBase();
+}
+
+// Accepts "https://new8.moviesdrive.cyou", "new8.moviesdrive.cyou"
+// or "//host/" and returns a bare https origin - but only for a real
+// MoviesDrive mirror. A typo, a stale entry or an unrelated host in
+// the third-party list must never redirect the provider elsewhere.
+function normalizeOrigin(value) {
+var url = decode(String(value || '')).trim();
+
+if (!url) return '';
+if (url.indexOf('//') === 0) url = 'https:' + url;
+if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+
+var match = url.match(/^(https?:\/\/[^\/?#]+)/i);
+
+if (!match) return '';
+
+var origin = match[1].replace(/\/+$/, '');
+
+return isSiteUrl(origin) ? origin : '';
+}
+
+// The list is a flat object such as { "moviesdrive": "https://new8..." }.
+// Fall back to a case/dash-insensitive key scan in case it gets renamed.
+function pickDomain(list) {
+if (!list || typeof list !== 'object') return '';
+
+if (typeof list[DOMAIN_LIST.key] === 'string') {
+return list[DOMAIN_LIST.key];
+}
+
+var keys = Object.keys(list);
+
+for (var i = 0; i < keys.length; i++) {
+var name = keys[i].toLowerCase().replace(/[^a-z0-9]/g, '');
+
+if (name === 'moviesdrive' || name === 'moviesdrives' || name === 'moviesdrivemirror') {
+if (typeof list[keys[i]] === 'string') return list[keys[i]];
+}
+}
+
+return '';
+}
+
+async function domainFromList() {
+for (var i = 0; i < DOMAIN_LIST.urls.length; i++) {
+try {
+var response = await http_get(DOMAIN_LIST.urls[i], {
+'Accept': 'application/json',
+'User-Agent': DESKTOP_UA
+});
+
+if (!response || (response.status && (response.status < 200 || response.status >= 400))) {
+throw new Error('HTTP ' + (response && response.status));
+}
+
+var origin = normalizeOrigin(pickDomain(JSON.parse(String(response.body || ''))));
+
+if (origin) return origin;
+} catch (error) {
+note(
+'Domain list unavailable (' + DOMAIN_LIST.urls[i] + '): ' + String(error)
+);
+}
+}
+
+return '';
+}
+
+async function reachable(origin) {
+try {
+await get(origin + '/');
+return true;
+} catch (error) {
+return false;
+}
+}
+
+// Resolves once per session: listed domain first, manifest as backup.
+// A stale entry (or a mirror blocked for this user) is skipped, so the
+// app never ends up pinned to a dead origin.
+async function ensureBase() {
+if (activeBase) return activeBase;
+if (baseRequest) return baseRequest;
+
+baseRequest = (async function () {
+var candidates = [];
+
+try {
+var listed = await domainFromList();
+if (listed) candidates.push(listed);
+} catch (error) {
+note('Domain lookup failed: ' + String(error));
+}
+
+if (manifestBase() && candidates.indexOf(manifestBase()) < 0) {
+candidates.push(manifestBase());
+}
+
+for (var i = 0; i < candidates.length; i++) {
+if (await reachable(candidates[i])) {
+activeBase = candidates[i];
+note('MoviesDrive origin: ' + activeBase);
+return activeBase;
+}
+
+note('MoviesDrive origin unreachable: ' + candidates[i]);
+}
+
+activeBase = manifestBase();
+return activeBase;
+})();
+
+try {
+return await baseRequest;
+} catch (error) {
+activeBase = manifestBase();
+return activeBase;
+}
+}
+
+// Named HTML entities the site actually uses in titles and synopses.
+// Without this, WP text such as "officer&rsquo;s" reached the app raw.
+var NAMED_ENTITIES = {
+amp: '&', quot: '"', apos: "'", lt: '<', gt: '>', nbsp: ' ',
+rsquo: '\u2019', lsquo: '\u2018', rdquo: '\u201D', ldquo: '\u201C',
+ndash: '\u2013', mdash: '\u2014', hellip: '\u2026', bull: '\u2022',
+middot: '\u00B7', times: '\u00D7', deg: '\u00B0',
+laquo: '\u00AB', raquo: '\u00BB', sbquo: '\u201A', bdquo: '\u201E'
+};
 
 function decode(value) {
 return String(value || '')
@@ -54,12 +238,10 @@ return String.fromCharCode(parseInt(number, 16));
 .replace(/&#(\d+);/g, function (_, number) {
 return String.fromCharCode(parseInt(number, 10));
 })
-.replace(/&amp;/gi, '&')
-.replace(/&quot;/gi, '"')
-.replace(/&#39;|&apos;/gi, "'")
-.replace(/&lt;/gi, '<')
-.replace(/&gt;/gi, '>')
-.replace(/&nbsp;/gi, ' ');
+.replace(/&([a-z][a-z0-9]{1,10});/gi, function (all, name) {
+var named = NAMED_ENTITIES[name.toLowerCase()];
+return named === undefined ? all : named;
+});
 }
 
 function text(value) {
@@ -178,7 +360,7 @@ if (/^https:\/\/image\.tmdb\.org\/t\/p\/[a-z0-9]+\/[A-Za-z0-9]+\.(?:jpe?g|png|we
 return original;
 }
 } catch (error) {
-console.error('Could not decode poster URL: ' + String(error));
+note('Could not decode poster URL: ' + String(error));
 }
 }
 }
@@ -205,6 +387,34 @@ if (!src) continue;
 if (/^https:\/\/(?:image\.tmdb\.org|m\.media-amazon\.com|yt3\.ggpht\.com|lh3\.googleusercontent\.com|i\.imgur\.com)\//i.test(src)) {
 return src;
 }
+}
+
+return '';
+}
+
+// Post pages expose no meta description, so the synopsis is read
+// from the block right after the "Storyline" heading:
+//   <h3>&diams; Storyline-</h3><h5>Set in the year 1258 ...</h5>
+function synopsis(html) {
+var heads = /<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]\s*>/gi;
+var match;
+
+while ((match = heads.exec(html)) !== null) {
+if (!/\b(storyline|synopsis|plot|story)\b/i.test(text(match[0]))) continue;
+
+// The synopsis is the very next heading or paragraph after the label.
+var next = /<(h[1-6]|p)\b[^>]*>([\s\S]*?)<\/\1\s*>/i.exec(html.slice(heads.lastIndex));
+
+if (!next) continue;
+
+var body = text(next[2]);
+
+// Ignore layout labels such as "Screenshots" or "Watch Free".
+if (body.length < 40 || /^(?:screen\s*-?\s*shots?|download|watch(?:\s+online)?|trailer)\b/i.test(body)) {
+continue;
+}
+
+return body;
 }
 
 return '';
@@ -241,7 +451,7 @@ return !/^(category|page|wp-|search|author|tag|date|feed|comments|privacy|terms|
 
 async function get(url) {
 var response = await http_get(url, {
-'User-Agent': 'Mozilla/5.0',
+'User-Agent': DESKTOP_UA,
 'Accept': 'text/html,application/xhtml+xml'
 });
 
@@ -501,14 +711,14 @@ var items = listings(await get(base() + searchPath(term, pageNumber)));
 
 if (items.length) return items;
 } catch (error) {
-console.error('Search page failed: ' + String(error));
+note('Search page failed: ' + String(error));
 }
 
 // 2. WordPress REST search index.
 try {
 return await restSearch(term, pageNumber);
 } catch (error) {
-console.error('REST search failed: ' + String(error));
+note('REST search failed: ' + String(error));
 }
 
 return [];
@@ -560,7 +770,7 @@ return { items: items, path: path, error: null };
 }
 } catch (error) {
 lastError = error;
-console.error(
+note(
 'Home section ' +
 section.name +
 ' (' +
@@ -576,6 +786,9 @@ return { items: [], path: '', error: lastError };
 
 async function getHome(callback) {
 try {
+// Resolve the current domain before building any row URL.
+await ensureBase();
+
 var results = await Promise.all(
 HOME_SECTIONS.map(function (section) {
 return sectionItems(section);
@@ -622,6 +835,8 @@ page = 1;
 }
 
 try {
+await ensureBase();
+
 var term = String(query || '').trim();
 
 if (!term) {
@@ -667,6 +882,47 @@ label: text(m[0])
 return list;
 }
 
+// Numeric resolution of a label: "720p" -> 720, "4k" -> 2160,
+// anything without a resolution -> 0.
+function resolutionOf(value) {
+var match = String(value || '').match(/\b(480p|576p|720p|1080p|1440p|2160p|2k|4k)\b/i);
+
+if (!match) return 0;
+
+var token = match[1].toLowerCase();
+
+if (token === '4k') return 2160;
+if (token === '2k') return 1440;
+
+return Number(token.replace(/[^0-9]/g, '')) || 0;
+}
+
+// Episode numbers from a heading such as "EP01 - 480p [280 MB]",
+// "Episode 3" or "Episodes: 13-17".
+// The range end is rejected when it is really a resolution of the
+// file: without this, "EP01 - 480p" became "Episodes 1-480 (combined
+// file)" and one episode turned into 480.
+var RESOLUTIONS = [144, 240, 360, 480, 540, 576, 720, 900, 1080, 1440, 2160, 4320];
+
+function episodeNumbers(label) {
+var match = String(label || '').match(
+/\b(?:episodes?|ep)\s*[.:]?\s*(\d{1,3})(?!\d)(?!\s*p\b)(?:\s*(?:[-–—+]|\bto\b)\s*(?:ep(?:isode)?s?\s*)?(\d{1,3})(?!\d))?/i
+);
+
+if (!match) return null;
+
+var first = Number(match[1]);
+var last = match[2] ? Number(match[2]) : first;
+
+if (last !== first && (last < first || RESOLUTIONS.indexOf(last) >= 0)) {
+last = first;
+}
+
+if (!first) return null;
+
+return { first: first, last: last };
+}
+
 function anchorsIn(html) {
 return html.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
 }
@@ -710,19 +966,25 @@ if (!label || /^zip\b/i.test(label)) continue;
 var link = anchorHref(m[0], seriesUrl);
 if (!link) continue;
 
-var isArchiveHost = /^https:\/\/mdrive\.lol\/archive\/\d+\/?(?:[?#].*)?$/i.test(link);
+var isArchiveHost = isMdriveUrl(link);
 var isNewHost = /^https:\/\/m4ulinks\.[a-z]+\/number\/\d+/i.test(link);
 var isLegacyHost = /^https:\/\/(?:www\.)?nexdrive\.beer\//i.test(link);
 
 if (!isArchiveHost && !isNewHost && !isLegacyHost) continue;
 
+// The link's own text is authoritative. Previously 480p links were
+// not recognised here ("480p Single Episode"), so they inherited the
+// 720p label of the group above them and showed up in the app as
+// "720P" while actually playing a 480p file.
 var quality =
-(label.match(/\b(720p|1080p|1440p|2160p|2k|4k)\b/i) || [])[1] ||
+(label.match(/\b(480p|576p|720p|1080p|1440p|2160p|2k|4k)\b/i) || [])[1] ||
 (nearest(m.index, /\b(720p|1080p|1440p|2160p|2k|4k)\b/i) || [])[1];
 
-// 480p is deliberately ignored: those streams are filtered out of
-// the stream list anyway, so fetching them would waste requests.
 if (!quality) continue;
+
+// 480p and below stay out: the stream list drops them anyway, so
+// fetching those archive pages would only waste requests.
+if (resolutionOf(quality) && resolutionOf(quality) < 720) continue;
 
 var seasonMatch = nearest(m.index, /\bseason\s*(\d{1,2})\b|\bs(\d{1,2})\b/i);
 var season = seasonMatch ? Number(seasonMatch[1] || seasonMatch[2]) : fallbackSeason;
@@ -747,7 +1009,7 @@ var pages = [];
 for (var start = 0; start < Math.min(groups.length, 12); start += 3) {
 var batch = await Promise.all(groups.slice(start, start + 3).map(async function (group) {
 try { return { group: group, html: await get(group.url) }; }
-catch (e) { console.error('Episode list request failed: ' + String(e)); return null; }
+catch (e) { note('Episode list request failed: ' + String(e)); return null; }
 }));
 pages = pages.concat(batch);
 }
@@ -770,9 +1032,8 @@ if (page.group.legacy) {
 // V-Cloud / FastDL / V-Drive links underneath.
 var episodeHeads = [], er = /<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]\s*>/gi, match;
 while ((match = er.exec(page.html)) !== null) {
-var label = text(match[0]);
-var ep = label.match(/\bepisodes?\s*[.:]?\s*(\d+)(?:\s*(?:[-–—+]|\bto\b)\s*(?:ep?\s*)?(\d+))?/i);
-if (ep) episodeHeads.push({ start: match.index, end: er.lastIndex, first: Number(ep[1]), last: ep[2] ? Number(ep[2]) : Number(ep[1]) });
+var ep = episodeNumbers(text(match[0]));
+if (ep) episodeHeads.push({ start: match.index, end: er.lastIndex, first: ep.first, last: ep.last });
 }
 if (!episodeHeads.length) {
 add(page.group, 1, 1, [page.group.url]);
@@ -781,7 +1042,7 @@ return;
 episodeHeads.forEach(function (ep, i) {
 var end = i + 1 < episodeHeads.length ? episodeHeads[i + 1].start : page.html.length;
 var links = extractLinks(page.html.slice(ep.end, end), page.group.url).filter(function (url) {
-return /^https:\/\/(?:www\.)?vcloud\.beer\//i.test(url) || isFastDl(url) || isVDrive(url);
+return isVcloud(url) || isFastDl(url) || isVDrive(url);
 });
 add(page.group, ep.first, ep.last, links);
 });
@@ -796,16 +1057,14 @@ var epBlocks = [];
 // pages used "-:Episodes: 3:-". Both forms are recognised, including
 // combined ranges like "Episodes: 13-17".
 pageHeads.forEach(function (h) {
-var ep = h.label.match(
-/\b(?:episodes?|ep)\s*[.:]?\s*(\d{1,3})(?:\s*(?:[-–—+]|\bto\b)\s*(?:ep(?:isode)?s?\s*)?(\d{1,3}))?/i
-);
+var ep = episodeNumbers(h.label);
 
 if (!ep) return;
 
 epBlocks.push({
 start: h.end,
-first: Number(ep[1]),
-last: ep[2] ? Number(ep[2]) : Number(ep[1])
+first: ep.first,
+last: ep.last
 });
 });
 
@@ -813,8 +1072,7 @@ function hostLinksIn(region) {
 return anchorsIn(region)
 .map(function (a) { return anchorHref(a, page.group.url); })
 .filter(function (url) {
-return /^https:\/\/(?:www\.)?hubcloud\.pw\/drive\//i.test(url) ||
-/^https:\/\/(?:www\.)?gdflix\.(?:vip|io)\/file\//i.test(url);
+return isHubCloud(url) || isGdflix(url);
 });
 }
 
@@ -859,9 +1117,12 @@ episode: ep.first
 // =====================================
 
 async function load(url, callback) {
+try {
+// The origin has to be known before a mirror URL can be rewritten.
+await ensureBase();
+
 url = normalizeSiteUrl(url);
 
-try {
 if (!isSourcePage(url)) {
 throw new Error('Not a page on the configured site');
 }
@@ -911,7 +1172,8 @@ type: itemType,
 year: yearOf(title),
 description:
 meta(html, 'description') ||
-meta(html, 'og:description'),
+meta(html, 'og:description') ||
+synopsis(html),
 episodes: episodes
 });
 
@@ -1029,7 +1291,7 @@ return out;
 }
 
 function isFastDl(url) {
-return /^https:\/\/(?:www\.)?fastdl\.beer\/(?:embed\?download=[A-Za-z0-9_-]+|dl\.php\?link=https(?:%3A|:))/i.test(url || '');
+return /^https:\/\/(?:[A-Za-z0-9-]+\.)?fastdl\.[a-z]{2,10}\/(?:embed\?download=[A-Za-z0-9_-]+|dl\.php\?link=https(?:%3A|:))/i.test(url || '');
 }
 
 function fastDlRedirect(html) {
@@ -1041,13 +1303,13 @@ return match ? decode(match[1]).trim() : '';
 }
 
 function nextHost(url) {
-if (/^https:\/\/mdrive\.lol\/archive\/\d+\/?(?:[?#].*)?$/i.test(url)) return true;
-if (/^https:\/\/(?:www\.)?vcloud\.beer\//i.test(url)) return true;
+if (isMdriveUrl(url)) return true;
+if (isVcloud(url)) return true;
 if (isFastDl(url)) return true;
 if (/^https:\/\/m4ulinks\.[a-z]+\/number\/\d+/i.test(url)) return true;
 if (/^https:\/\/m4uplay\.quest\/file\//i.test(url)) return true;
-if (/^https:\/\/(?:www\.)?hubcloud\.pw\/drive\//i.test(url)) return true;
-if (/^https:\/\/(?:www\.)?gdflix\.(?:vip|io)\/file\//i.test(url)) return true;
+if (isHubCloud(url)) return true;
+if (isGdflix(url)) return true;
 if (/^https:\/\/pixeldrain\.dev\/u\/[A-Za-z0-9]+\/?(?:\?.*)?$/i.test(url)) return true;
 // Ignore NexDrive navigation/category pages, which contain unrelated files.
 return /^https:\/\/(?:www\.)?nexdrive\.beer\/genxfm\d+\/?(?:[?#].*)?$/i.test(url);
@@ -1113,7 +1375,7 @@ var root = 'https://one.vegadrive.me';
 var jar = {};
 
 async function request(url, referer, accept) {
-var headers = { 'User-Agent': 'Mozilla/5.0', 'Accept': accept || 'text/html,application/xhtml+xml' };
+var headers = { 'User-Agent': DESKTOP_UA, 'Accept': accept || 'text/html,application/xhtml+xml' };
 if (referer) headers.Referer = referer;
 var cookies = Object.keys(jar).map(function (key) { return key + '=' + jar[key]; }).join('; ');
 if (cookies) headers.Cookie = cookies;
@@ -1163,8 +1425,19 @@ throw new Error('V-Drive link not ready');
 // HubCloud share pages hide the real file behind a "generate link"
 // endpoint (gamerxyt.com). That page lists presigned R2 download
 // URLs for the file, which the player can stream directly.
+// Download hosts rotate their TLD as often as the site does
+// (hubcloud.pw -> hubcloud.mov, gdflix.vip -> new12.gdflix.io,
+// mdrive.lol), so match the brand name instead of one fixed domain.
+function isMdriveUrl(url) {
+return /^https:\/\/mdrive\.[a-z]{2,10}\/archive\/\d+\/?(?:[?#].*)?$/i.test(url || '');
+}
+
 function isHubCloud(url) {
-return /^https:\/\/(?:www\.)?hubcloud\.pw\/drive\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
+return /^https:\/\/(?:[A-Za-z0-9-]+\.)?hubcloud\.[a-z]{2,10}\/drive\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
+}
+
+function isVcloud(url) {
+return /^https:\/\/(?:[A-Za-z0-9-]+\.)?vcloud\.[a-z]{2,10}\//i.test(url || '');
 }
 
 // Combined episode packs (e.g. "Episodes: 13-17") are uploaded as
@@ -1192,7 +1465,7 @@ var id = match[1];
 
 var response = await http_get(
 'https://pixeldrain.dev/api/file/' + id + '/info',
-{ 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' }
+{ 'Accept': 'application/json', 'User-Agent': DESKTOP_UA }
 );
 
 if (!response || response.status < 200 || response.status >= 300) {
@@ -1252,7 +1525,7 @@ try {
 var decoded = safeAtob(hb[1].replace(/-/g, '+').replace(/_/g, '/'));
 if (/^https:\/\//i.test(decoded)) urls.push(decoded);
 } catch (error) {
-console.error('Could not decode HubCloud player URL: ' + String(error));
+note('Could not decode HubCloud player URL: ' + String(error));
 }
 }
 }
@@ -1263,7 +1536,7 @@ for (var i = 0; i < pixelIds.length; i++) {
 try {
 urls.push(await resolvePixelDrain('https://pixeldrain.dev/u/' + pixelIds[i]));
 } catch (error) {
-console.error('PixelDrain mirror skipped: ' + String(error));
+note('PixelDrain mirror skipped: ' + String(error));
 }
 }
 
@@ -1278,7 +1551,7 @@ return urls;
 // to ad redirects), so only accept links that already look like
 // direct media files.
 function isGdflix(url) {
-return /^https:\/\/(?:www\.)?gdflix\.(?:vip|io)\/file\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
+return /^https:\/\/(?:[A-Za-z0-9-]+\.)?gdflix\.[a-z]{2,10}\/file\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
 }
 
 async function resolveGdflix(shareUrl) {
@@ -1309,9 +1582,11 @@ return urls;
 // =====================================
 
 async function loadStreams(url, callback) {
+try {
+await ensureBase();
+
 url = normalizeSiteUrl(url);
 
-try {
 var marker = '#skyepisode=';
 var markerIndex = url.indexOf(marker);
 var episodeLinks = null;
@@ -1381,7 +1656,7 @@ failures++;
 var host =
 (page.match(/^https?:\/\/([^/]+)/i) || [])[1];
 
-console.error(
+note(
 'Host request failed: ' +
 (host || 'unknown host') +
 ', step=' + depth +
@@ -1412,7 +1687,7 @@ if (/Archive pack/i.test(String(error))) {
 archiveOnly = true;
 } else {
 failures++;
-console.error('HubCloud resolve failed: ' + String(error));
+note('HubCloud resolve failed: ' + String(error));
 }
 }
 return;
@@ -1426,7 +1701,7 @@ addStream(pixelUrl, 'PixelServer (' + quality + ')', quality);
 if (/Archive pack/i.test(String(error))) {
 archiveOnly = true;
 } else {
-console.error('PixelDrain resolve skipped: ' + String(error));
+note('PixelDrain resolve skipped: ' + String(error));
 }
 }
 return;
@@ -1443,7 +1718,7 @@ if (/Archive pack/i.test(String(error))) {
 archiveOnly = true;
 } else {
 // GDFlix usually needs a browser; HubCloud is the primary host.
-console.error('GDFlix resolve skipped: ' + String(error));
+note('GDFlix resolve skipped: ' + String(error));
 }
 }
 return;
@@ -1459,7 +1734,7 @@ return /v\s*-?\s*drive/i.test(text(anchor));
 return anchorHref(anchor, page);
 });
 
-if (/^https:\/\/(?:www\.)?vcloud\.beer\//i.test(page)) {
+if (isVcloud(page)) {
 var tokenUrl = tokenPage(html, page);
 
 if (tokenUrl) {
@@ -1493,7 +1768,7 @@ link,
 linkQuality,
 { Referer: page }
 );
-} else if (/^https:\/\/(?:www\.)?vcloud\.beer\//i.test(page) &&
+} else if (isVcloud(page) &&
 /^https:\/\/pixeldrain\.dev\/u\/[A-Za-z0-9]+\/?(?:[?#].*)?$/i.test(link)) {
 var pixelId = link.match(/^https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)/i)[1];
 if (pixelCandidates.indexOf(pixelId) < 0) pixelCandidates.push(pixelId);
@@ -1521,7 +1796,7 @@ next.push(link);
 await Promise.all(pixelCandidates.slice(0, 8).map(async function (id) {
 try {
 var infoUrl = 'https://pixeldrain.dev/api/file/' + id + '/info';
-var response = await http_get(infoUrl, { 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0' });
+var response = await http_get(infoUrl, { 'Accept': 'application/json', 'User-Agent': DESKTOP_UA });
 if (!response || response.status < 200 || response.status >= 300) return;
 var info = JSON.parse(String(response.body || ''));
 if (!info || info.success !== true || info.can_download === false ||
@@ -1529,7 +1804,7 @@ if (!info || info.success !== true || info.can_download === false ||
 var pixelVideo = 'https://pixeldrain.dev/api/file/' + id;
 addStream(pixelVideo, 'V-Cloud / PixelServer (' + quality + ')', quality);
 } catch (error) {
-console.error('PixelServer metadata check failed: ' + String(error));
+note('PixelServer metadata check failed: ' + String(error));
 }
 }));
 
@@ -1599,7 +1874,7 @@ addStream(u, 'GDFlix (' + label + ')', label);
 if (/Archive pack/i.test(String(error))) {
 archiveOnly = true;
 } else {
-console.error('GDFlix fallback failed: ' + String(error));
+note('GDFlix fallback failed: ' + String(error));
 }
 }
 }
@@ -1616,7 +1891,7 @@ var label = String(fallback[j].quality || 'Auto');
 addStream(video, 'V-Drive (' + label + ')', label);
 } catch (error) {
 failures++;
-console.error('V-Drive fallback failed: ' + String(error));
+note('V-Drive fallback failed: ' + String(error));
 }
 }
 }
@@ -1641,6 +1916,19 @@ message:
 'No direct stream found; a host page could not ' +
 'be loaded. Browser verification or an unsupported ' +
 'host may be required.'
+});
+}
+
+// Nothing playable at all (typically a GDFliX-only post): report it
+// instead of handing the player an empty list.
+if (!found.length) {
+return callback({
+success: false,
+errorCode: 'UNKNOWN_ERROR',
+message:
+'No playable stream found for this link. Try another ' +
+'quality, or open the post on the website - GDFliX-only ' +
+'files need a browser to unlock.'
 });
 }
 
