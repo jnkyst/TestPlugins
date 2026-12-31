@@ -93,7 +93,7 @@
   {
     "packageName": "com.jnkyst.repo.moviesdrive",
     "name": "MoviesDrive",
-    "version": 1,
+    "version": 2,
     "description": "Provider for MoviesDrives - Latest Release, TV Shows, Web Series and Hollywood Movies",
     "author": "Jnkyst",
     "baseUrl": "https://new8.moviesdrive.cyou/",
