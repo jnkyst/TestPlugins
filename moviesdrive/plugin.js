@@ -1014,13 +1014,17 @@ catch (e) { note('Episode list request failed: ' + String(e)); return null; }
 pages = pages.concat(batch);
 }
 
-function add(group, first, last, links) {
+function add(group, first, last, links, size) {
 if (!first || !links.length) return;
 last = last || first;
 var key = group.season + ':' + first + ':' + last;
 if (!entries[key]) entries[key] = { season: group.season, first: first, last: last, links: [] };
 links.forEach(function (url) {
-if (!entries[key].links.some(function (e) { return e.url === url; })) entries[key].links.push({ url: url, quality: group.quality });
+if (!entries[key].links.some(function (e) { return e.url === url; })) {
+// The size is carried in the episode payload so the app can show
+// "1080P, 2.69 GB" before any host is contacted.
+entries[key].links.push({ url: url, quality: group.quality, size: size || '' });
+}
 });
 }
 
@@ -1032,8 +1036,9 @@ if (page.group.legacy) {
 // V-Cloud / FastDL / V-Drive links underneath.
 var episodeHeads = [], er = /<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]\s*>/gi, match;
 while ((match = er.exec(page.html)) !== null) {
-var ep = episodeNumbers(text(match[0]));
-if (ep) episodeHeads.push({ start: match.index, end: er.lastIndex, first: ep.first, last: ep.last });
+var headLabel = text(match[0]);
+var ep = episodeNumbers(headLabel);
+if (ep) episodeHeads.push({ start: match.index, end: er.lastIndex, first: ep.first, last: ep.last, size: sizeIn(headLabel) });
 }
 if (!episodeHeads.length) {
 add(page.group, 1, 1, [page.group.url]);
@@ -1044,7 +1049,7 @@ var end = i + 1 < episodeHeads.length ? episodeHeads[i + 1].start : page.html.le
 var links = extractLinks(page.html.slice(ep.end, end), page.group.url).filter(function (url) {
 return isVcloud(url) || isFastDl(url) || isVDrive(url);
 });
-add(page.group, ep.first, ep.last, links);
+add(page.group, ep.first, ep.last, links, ep.size);
 });
 return;
 }
@@ -1064,7 +1069,8 @@ if (!ep) return;
 epBlocks.push({
 start: h.end,
 first: ep.first,
-last: ep.last
+last: ep.last,
+size: sizeIn(h.label)
 });
 });
 
@@ -1082,7 +1088,7 @@ if (epBlocks.length) {
 // still captured.
 epBlocks.forEach(function (block, i) {
 var end = i + 1 < epBlocks.length ? epBlocks[i + 1].start : page.html.length;
-add(page.group, block.first, block.last, hostLinksIn(page.html.slice(block.start, end)));
+add(page.group, block.first, block.last, hostLinksIn(page.html.slice(block.start, end)), block.size);
 });
 } else {
 // A link page without episode headings holds a single file for
@@ -1190,6 +1196,42 @@ fail(callback, error);
 // STREAM HELPERS
 // =====================================
 
+// ── File sizes ────────────────────────────────────────────────
+// Three sources are used, most accurate first:
+//   1. HubCloud share pages print "File Size 710.02 MB"
+//   2. PixelDrain's metadata API returns exact bytes
+//   3. post / link pages label buttons like "720p x264 [1.82 GB]"
+function humanSize(bytes) {
+var value = Number(bytes);
+
+if (!value || !isFinite(value) || value <= 0) return '';
+
+var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+var index = 0;
+
+while (value >= 1024 && index < units.length - 1) {
+value = value / 1024;
+index++;
+}
+
+var rounded = value >= 100 ? String(Math.round(value)) : value.toFixed(2).replace(/\.?0+$/, '');
+
+return rounded + ' ' + units[index];
+}
+
+// "720p x264 [1.82 GB]" / "File Size 710.02 MB" -> "1.82 GB" / "710.02 MB"
+function sizeIn(value) {
+var match = String(value || '').match(/\b(\d+(?:\.\d+)?)\s*(KB|MB|GB|TB)\b/i);
+
+return match ? match[1] + ' ' + match[2].toUpperCase() : '';
+}
+
+function hubCloudSize(html) {
+var match = String(html || '').match(/File\s*Size[^0-9]{0,40}(\d+(?:\.\d+)?)\s*(KB|MB|GB|TB)/i);
+
+return match ? match[1] + ' ' + match[2].toUpperCase() : '';
+}
+
 function mediaUrl(url) {
 if (/^https?:\/\/(?:www\.)?megaup\.net\//i.test(url)) {
 return false;
@@ -1246,8 +1288,17 @@ var m;
 
 var hre = /<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]\s*>/gi;
 while ((m = hre.exec(html)) !== null) {
-var q = text(m[0]).match(/\b(2160p|1080p|1440p|720p|480p|4k|2k)\b/i);
-if (q) events.push({ index: m.index, quality: q[1].toUpperCase() });
+var heading = text(m[0]);
+var q = heading.match(/\b(2160p|1080p|1440p|720p|480p|4k|2k)\b/i);
+var headingSize = sizeIn(heading);
+
+if (q || headingSize) {
+events.push({
+index: m.index,
+quality: q ? q[1].toUpperCase() : '',
+size: headingSize
+});
+}
 }
 
 var are = /<a\b[^>]*>[\s\S]*?<\/a\s*>/gi;
@@ -1268,6 +1319,7 @@ events.push({
 index: m.index,
 url: link,
 quality: own ? own[1].toUpperCase() : '',
+size: sizeIn(label),
 label: label
 });
 }
@@ -1275,6 +1327,7 @@ label: label
 events.sort(function (a, b) { return a.index - b.index; });
 
 var current = fallbackQuality || 'Auto';
+var currentSize = '';
 var out = [];
 
 events.forEach(function (e) {
@@ -1282,8 +1335,17 @@ if (e.quality) {
 current = e.quality;
 }
 
+if (e.size) {
+currentSize = e.size;
+}
+
 if (e.url) {
-out.push({ url: e.url, quality: e.quality || current, label: e.label });
+out.push({
+url: e.url,
+quality: e.quality || current,
+size: e.size || currentSize,
+label: e.label
+});
 }
 });
 
@@ -1483,7 +1545,10 @@ if (!info || info.success !== true || info.can_download === false || !/^video\//
 throw new Error('PixelDrain file is not a playable video');
 }
 
-return 'https://pixeldrain.dev/api/file/' + id;
+return {
+url: 'https://pixeldrain.dev/api/file/' + id,
+size: humanSize(info && info.size) || sizeIn(String((info && info.name) || ''))
+};
 }
 
 async function resolveHubCloud(shareUrl) {
@@ -1495,13 +1560,18 @@ throw new Error('Archive pack (ZIP) cannot be streamed');
 
 var urls = [];
 var pixelIds = [];
+// HubCloud prints the real file size on both its page and the
+// gamerxyt mirror page, so whichever answers first wins.
+var pageSize = hubCloudSize(html);
 
 function collect(source) {
 var re = /https:\/\/[A-Za-z0-9-]+\.r2\.cloudflarestorage\.com\/[^\s"'<>]+/gi;
 var m;
 while ((m = re.exec(source)) !== null) {
 var u = decode(m[0]);
-if (urls.indexOf(u) < 0) urls.push(u);
+if (!urls.some(function (entry) { return entry.url === u; })) {
+urls.push({ url: u, size: pageSize });
+}
 }
 var pixelRe = /https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)/gi;
 while ((m = pixelRe.exec(source)) !== null) {
@@ -1513,7 +1583,9 @@ collect(html);
 
 var match = html.match(/https:\/\/gamerxyt\.com\/hubcloud\.php\?[^\s"'<>]+/i);
 if (match) {
-collect(await get(decode(match[0])));
+var mirrorHtml = await get(decode(match[0]));
+pageSize = pageSize || hubCloudSize(mirrorHtml);
+collect(mirrorHtml);
 }
 
 if (!urls.length) {
@@ -1523,7 +1595,9 @@ var hb = html.match(/hbplay\.pages\.dev\/\?u=([A-Za-z0-9+/=_-]+)/i);
 if (hb) {
 try {
 var decoded = safeAtob(hb[1].replace(/-/g, '+').replace(/_/g, '/'));
-if (/^https:\/\//i.test(decoded)) urls.push(decoded);
+if (/^https:\/\//i.test(decoded)) {
+urls.push({ url: decoded, size: pageSize });
+}
 } catch (error) {
 note('Could not decode HubCloud player URL: ' + String(error));
 }
@@ -1531,10 +1605,16 @@ note('Could not decode HubCloud player URL: ' + String(error));
 }
 
 // PixelDrain mirrors are second priority: validate each one via
-// the metadata API and append its direct URL after HubCloud's.
+// the metadata API and append its direct URL (with its exact size)
+// after HubCloud's.
 for (var i = 0; i < pixelIds.length; i++) {
 try {
-urls.push(await resolvePixelDrain('https://pixeldrain.dev/u/' + pixelIds[i]));
+var pixel = await resolvePixelDrain('https://pixeldrain.dev/u/' + pixelIds[i]);
+
+urls.push({
+url: pixel.url,
+size: pixel.size || pageSize
+});
 } catch (error) {
 note('PixelDrain mirror skipped: ' + String(error));
 }
@@ -1574,7 +1654,11 @@ if (!urls.length) {
 throw new Error('GDFlix direct link not found');
 }
 
-return urls;
+var gdSize = hubCloudSize(html);
+
+return urls.map(function (url) {
+return { url: url, size: gdSize };
+});
 }
 
 // =====================================
@@ -1628,21 +1712,36 @@ var archiveOnly = false;
 var vdriveCandidates = [];
 var gdflixCandidates = [];
 
-function addStream(streamUrl, source, quality, headers) {
+function addStream(streamUrl, source, quality, headers, size) {
 if (!streamUrl || seenStreams[streamUrl]) return;
 seenStreams[streamUrl] = true;
+
+// Show the size in the label the app prints, e.g.
+// "HubCloud (720P, 710.02 MB)", and expose it as a field too for
+// players that read StreamResult.size directly.
+var label = source;
+
+if (size && label.indexOf(size) < 0) {
+label = /\)$/.test(label)
+? label.replace(/\)$/, ', ' + size + ')')
+: label + ' (' + size + ')';
+}
+
 found.push(new StreamResult({
 url: streamUrl,
-source: source,
+source: label,
 quality: quality,
+size: size,
 headers: headers
 }));
 }
 
-async function scan(page, depth, quality) {
+async function scan(page, depth, quality, size) {
 if (seenPages[page] || depth > 3) {
 return;
 }
+
+size = size || '';
 
 seenPages[page] = true;
 
@@ -1672,15 +1771,15 @@ quality = qualityFrom(html, quality);
 // instead of being scanned for more links.
 if (isHubCloud(page)) {
 try {
-var hubUrls = await resolveHubCloud(page);
-hubUrls.forEach(function (u) {
+var hubResults = await resolveHubCloud(page);
+hubResults.forEach(function (entry) {
 // PixelDrain mirrors returned by resolveHubCloud are second
 // priority, after the HubCloud direct links.
-if (/^https:\/\/pixeldrain\.dev\/api\/file\//i.test(u)) {
-addStream(u, 'PixelServer (' + quality + ')', quality);
-} else {
-addStream(u, 'HubCloud (' + quality + ')', quality);
-}
+var name = /^https:\/\/pixeldrain\.dev\/api\/file\//i.test(entry.url)
+? 'PixelServer'
+: 'HubCloud';
+
+addStream(entry.url, name + ' (' + quality + ')', quality, null, entry.size || size);
 });
 } catch (error) {
 if (/Archive pack/i.test(String(error))) {
@@ -1695,8 +1794,8 @@ return;
 
 if (isPixelDrain(page)) {
 try {
-var pixelUrl = await resolvePixelDrain(page);
-addStream(pixelUrl, 'PixelServer (' + quality + ')', quality);
+var pixel = await resolvePixelDrain(page);
+addStream(pixel.url, 'PixelServer (' + quality + ')', quality, null, pixel.size || size);
 } catch (error) {
 if (/Archive pack/i.test(String(error))) {
 archiveOnly = true;
@@ -1709,9 +1808,9 @@ return;
 
 if (isGdflix(page)) {
 try {
-var gdUrls = await resolveGdflix(page);
-gdUrls.forEach(function (u) {
-addStream(u, 'GDFlix (' + quality + ')', quality);
+var gdResults = await resolveGdflix(page);
+gdResults.forEach(function (entry) {
+addStream(entry.url, 'GDFlix (' + quality + ')', quality, null, entry.size || size);
 });
 } catch (error) {
 if (/Archive pack/i.test(String(error))) {
@@ -1766,7 +1865,8 @@ addStream(
 link,
 (isFastDl(page) ? 'G-Direct' : 'V-Cloud / Direct') + ' (' + linkQuality + ')',
 linkQuality,
-{ Referer: page }
+{ Referer: page },
+entry.size || size
 );
 } else if (isVcloud(page) &&
 /^https:\/\/pixeldrain\.dev\/u\/[A-Za-z0-9]+\/?(?:[?#].*)?$/i.test(link)) {
@@ -1787,7 +1887,7 @@ nextHost(link) &&
 !seenPages[link] &&
 next.indexOf(link) < 0
 ) {
-next.push(link);
+next.push({ url: link, size: entry.size || size });
 }
 });
 
@@ -1802,7 +1902,7 @@ var info = JSON.parse(String(response.body || ''));
 if (!info || info.success !== true || info.can_download === false ||
 !/^video\//i.test(String(info.mime_type || ''))) return;
 var pixelVideo = 'https://pixeldrain.dev/api/file/' + id;
-addStream(pixelVideo, 'V-Cloud / PixelServer (' + quality + ')', quality);
+addStream(pixelVideo, 'V-Cloud / PixelServer (' + quality + ')', quality, null, humanSize(info.size));
 } catch (error) {
 note('PixelServer metadata check failed: ' + String(error));
 }
@@ -1812,8 +1912,8 @@ var limited = next.slice(0, 8);
 
 for (var i = 0; i < limited.length; i += 2) {
 await Promise.all(
-limited.slice(i, i + 2).map(function (link) {
-return scan(link, depth + 1, quality);
+limited.slice(i, i + 2).map(function (entry) {
+return scan(entry.url, depth + 1, quality, entry.size || size);
 })
 );
 }
@@ -1851,7 +1951,7 @@ if (isVDrive(entry.url)) vdriveCandidates.push(entry);
 });
 await Promise.all(
 validLinks.filter(function (entry) { return !isVDrive(entry.url); }).map(function (entry) {
-return scan(entry.url, 0, String(entry.quality || 'Auto'));
+return scan(entry.url, 0, String(entry.quality || 'Auto'), entry.size || '');
 })
 );
 } else if (isVDrive(url)) {
@@ -1865,10 +1965,10 @@ if (!found.length && gdflixCandidates.length) {
 var gdFallback = gdflixCandidates.slice(0, 4);
 for (var g = 0; g < gdFallback.length; g++) {
 try {
-var gdUrls = await resolveGdflix(gdFallback[g].url);
-gdUrls.forEach(function (u) {
+var gdResults = await resolveGdflix(gdFallback[g].url);
+gdResults.forEach(function (entry) {
 var label = String(gdFallback[g].quality || 'Auto');
-addStream(u, 'GDFlix (' + label + ')', label);
+addStream(entry.url, 'GDFlix (' + label + ')', label, null, entry.size || gdFallback[g].size || '');
 });
 } catch (error) {
 if (/Archive pack/i.test(String(error))) {
@@ -1888,7 +1988,7 @@ for (var j = 0; j < fallback.length; j++) {
 try {
 var video = await resolveVDrive(fallback[j].url);
 var label = String(fallback[j].quality || 'Auto');
-addStream(video, 'V-Drive (' + label + ')', label);
+addStream(video, 'V-Drive (' + label + ')', label, null, fallback[j].size || '');
 } catch (error) {
 failures++;
 note('V-Drive fallback failed: ' + String(error));
