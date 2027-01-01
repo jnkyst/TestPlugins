@@ -38,7 +38,7 @@
 
     // Bump on every shipped change: the details page shows it as a tag, so a
     // screenshot tells us which bundle the app is actually running.
-    var BUILD = 25;
+    var BUILD = 27;
 
     // What a caller should see when a step fails. The old code reported
     // `e.stack`, which the deploy step minifies into something like
@@ -1579,26 +1579,60 @@
             return { err: '/' + String(lastWhy).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim().slice(0, 46) };
         }
 
-        // Stream Online / Instant first: they are the playback servers
-        var pick = null;
-        for (var i = 0; i < buttons.length && !pick; i++) {
-            if (/stream online|instant/i.test(buttons[i].label)) pick = buttons[i];
+        // Stream Online / Instant first, then any other server. A button is not
+        // always the file: some of them are player pages, which is what produced
+        // "served a page, not a video" in the app (§29). So each address is probed,
+        // and if it answers with HTML it is opened once to look for the media inside
+        // (`#EXTM3U`, a jwplayer source, an iframe). Three servers at most.
+        var order = [];
+        buttons.forEach(function (b) {
+            if (/stream online|instant/i.test(b.label)) order.push(b);
+        });
+        buttons.forEach(function (b) {
+            if (order.indexOf(b) === -1) order.push(b);
+        });
+
+        var seenAddr = {}, lastWhy = 'served a page, not a video';
+        var firstServer = order.length ? shortAddr(order[0].url) : '';
+        for (var i = 0; i < order.length && i < 3; i++) {
+            var addr = order[i].url;
+            if (!addr || seenAddr[addr]) continue;
+            seenAddr[addr] = 1;
+            // Where each server actually pointed. A dump of this line is the whole
+            // difference between "the host is odd" and "the host is wrong" (§30).
+            trace('b' + BUILD + ' server ' + (i + 1) + ': ' + shortAddr(addr) +
+                  ' (' + String(order[i].label || 'server').slice(0, 24) + ')');
+
+            var mediaUrl = addr;
+            var check = await probeMedia(mediaUrl, fileUrl);
+            if (!check) {
+                var deep = '';
+                try { deep = await mediaFromPlayer(addr, fileUrl, 1); } catch (e) { deep = ''; }
+                if (deep && deep !== addr) {
+                    mediaUrl = deep;
+                    check = await probeMedia(mediaUrl, addr);
+                }
+            }
+            if (!check) {
+                lastWhy = 'servers are pages, not files' +
+                    (firstServer ? ' · ' + firstServer : '');
+                continue;
+            }
+
+            // a teaser is orders of magnitude smaller than the size on the row's label
+            if (check.size && cand.bytes && check.size * 8 < cand.bytes) {
+                return { err: 'teaser only, not the film' };
+            }
+            return {
+                stream: new StreamResult({
+                    url: mediaUrl,
+                    source: 'CineFreak' + (cand.quality ? ' · ' + cand.quality + 'p' : ''),
+                    quality: cand.quality || undefined,
+                    headers: check.headers
+                })
+            };
         }
-        pick = pick || buttons[0];
-
-        var check = await probeMedia(pick.url, fileUrl);
-        if (!check) return { err: 'served a page, not a video' };
-        // a teaser is orders of magnitude smaller than the size on the row's label
-        if (check.size && cand.bytes && check.size * 8 < cand.bytes) return { err: 'teaser only, not the film' };
-
-        return {
-            stream: new StreamResult({
-                url: pick.url,
-                source: 'CineFreak' + (cand.quality ? ' · ' + cand.quality + 'p' : ''),
-                quality: cand.quality || undefined,
-                headers: check.headers
-            })
-        };
+        return { err: lastWhy };
     }
 
     /**
