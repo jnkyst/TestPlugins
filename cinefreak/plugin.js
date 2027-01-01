@@ -38,7 +38,7 @@
 
     // Bump on every shipped change: the details page shows it as a tag, so a
     // screenshot tells us which bundle the app is actually running.
-    var BUILD = 27;
+    var BUILD = 28;
 
     // What a caller should see when a step fails. The old code reported
     // `e.stack`, which the deploy step minifies into something like
@@ -1523,11 +1523,58 @@
      * solveCaptcha; without it the host only serves the teaser, so nothing is
      * returned rather than a 60-second advert labelled "1080p".
      */
+    /**
+     * The local bridge (`bridge/bridge.py`): a process the viewer starts on the same
+     * machine, which owns a real Chromium window and can therefore pass a Cloudflare
+     * check that this sandbox never can. It answers with the media address it saw on
+     * the wire. Not running → every call below behaves exactly as before.
+     */
+    var BRIDGE = 'http://127.0.0.1:8791';
+
+    async function bridgeStream(fileUrl, cand) {
+        var res = null;
+        try {
+            res = await requestGet(BRIDGE + '/resolve?u=' + encodeURIComponent(fileUrl),
+                { 'User-Agent': UA, 'Accept': 'application/json' });
+        } catch (e) { return { down: true }; }                    // no bridge: not an error
+
+        // anything other than a clean answer means "no bridge here" — never a row
+        if (!res || (res.status !== 200 && res.status !== 206)) {
+            var why = '';
+            try { why = (parseJson(res && res.body) || {}).error || ''; } catch (e) { why = ''; }
+            if (why && res.status >= 500) return { err: 'bridge: ' + shortMsg(why) };
+            return { down: true };
+        }
+
+        var j = parseJson(res.body);
+        if (!j || !j.url) return { err: 'bridge: no address' };
+
+        var check = await probeMedia(j.url, fileUrl);
+        if (!check) return { err: 'bridge: address is not a video' };
+        if (check.size && cand.bytes && check.size * 8 < cand.bytes) {
+            return { err: 'teaser only, not the film' };
+        }
+        trace('b' + BUILD + ' bridge served ' + shortAddr(j.url));
+        return {
+            stream: new StreamResult({
+                url: j.url,
+                source: 'CineFreak' + (cand.quality ? ' · ' + cand.quality + 'p' : ''),
+                quality: cand.quality || undefined,
+                headers: check.headers
+            })
+        };
+    }
+
     async function resolveFilePage(cand, referer, budget) {
         var fileUrl = cand.url;
         var res;
         try { res = await requestGet(fileUrl, headers(fileUrl)); } catch (e) { res = null; }
         if (!res || !res.body) return { err: 'file page' };
+
+        // 0. the bridge first: it costs the viewer no captcha at all
+        var via = await bridgeStream(fileUrl, cand);
+        if (via && via.stream) return { stream: via.stream, viaBridge: true };
+        if (via && via.err) return { err: via.err };
 
         var key = findTsKey(res.body);
         var buttons = null, lastWhy = '';
@@ -1804,6 +1851,8 @@
                 catch (e) { got = { err: (e && e.message) || 'file host' }; }
                 if (got && got.stream && !made.some(function (m) { return m.url === got.stream.url; })) {
                     made.push(got.stream);
+                    // the bridge already costs the viewer nothing; one row is enough
+                    if (got.viaBridge) break;
                 }
                 else if (got && got.err) {
                     var said = brief(got.err);                 // dedupe on what is shown
