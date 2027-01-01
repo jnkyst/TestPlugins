@@ -38,7 +38,7 @@
 
     // Bump on every shipped change: the details page shows it as a tag, so a
     // screenshot tells us which bundle the app is actually running.
-    var BUILD = 21;
+    var BUILD = 22;
 
     // What a caller should see when a step fails. The old code reported
     // `e.stack`, which the deploy step minifies into something like
@@ -1693,6 +1693,11 @@
             trace('b' + BUILD + ' loadStreams ' + pageUrl);
             var html = await fetchText(pageUrl);
             var id = episodeIdFromUrl(url);
+            // The final row is a handoff to the browser, and the site's player uses
+            // ?cfep= to open the right pack. Parsing wants the bare page; the person
+            // wants their episode, so keep both.
+            var handoffUrl = id ? pageUrl + (pageUrl.indexOf('?') > -1 ? '&' : '?') +
+                'cfep=' + encodeURIComponent(id) : pageUrl;
             var links = [];
 
             var eps = parseEpisodes(html, pageUrl);
@@ -1778,7 +1783,7 @@
             cb({
                 success: true,
                 data: [new StreamResult({
-                    url: pageUrl,
+                    url: handoffUrl,
                     source: 'CineFreak b' + BUILD + ' · ' + (why || 'nothing to play').slice(0, 185),
                     headers: { 'Referer': site() + '/', 'User-Agent': UA }
                 })]
