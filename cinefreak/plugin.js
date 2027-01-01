@@ -38,7 +38,7 @@
 
     // Bump on every shipped change: the details page shows it as a tag, so a
     // screenshot tells us which bundle the app is actually running.
-    var BUILD = 19;
+    var BUILD = 21;
 
     // What a caller should see when a step fails. The old code reported
     // `e.stack`, which the deploy step minifies into something like
@@ -746,23 +746,27 @@
         return /full-series|web-series|\bseason\b|series|episode|k-?drama/i.test(s) ? 'series' : 'movie';
     }
 
-    // artwork for related links that the page's own card grid did not show
-    var posterCache = new Map();
-    async function recPoster(url) {
-        if (posterCache.has(url)) return posterCache.get(url);
-        var found = '';
+    // artwork and status for related links — one fetch per page, cached, so the
+    // recommendation row costs nothing after the first look at a title.
+    var recCache = new Map();
+    async function recMeta(url) {
+        if (recCache.has(url)) return recCache.get(url);
+        var out = { poster: '', status: '' };
         try {
             var res = await http_get(url, { 'User-Agent': UA, 'Accept': 'text/html', 'Referer': site() + '/' });
             if (res && res.status >= 200 && res.status < 300) {
                 var h = String(res.body || '');
-                found = firstMatch(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)/i, h)
-                     || firstMatch(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i, h)
-                     || firstMatch(/<img[^>]+class=["'][^"']*wp-post-image[^"']*["'][^>]+src=["']([^"']+)/i, h)
-                     || '';
+                out.poster = firstMatch(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)/i, h)
+                          || firstMatch(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i, h)
+                          || firstMatch(/<img[^>]+class=["'][^"']*wp-post-image[^"']*["'][^>]+src=["']([^"']+)/i, h)
+                          || '';
+                // the tile's own page says it: "[All Episodes]" → completed, a NEW
+                // badge or "New Episode Weekly" → ongoing. No inventing.
+                out.status = pageStatus(h, firstMatch(/<span[^>]*class="[^"]*pt-sub[^"]*"[^>]*>([\s\S]*?)<\/span>/i, h)) || '';
             }
-        } catch (e) { found = ''; }
-        posterCache.set(url, found);
-        return found;
+        } catch (e) { /* a dead tile is not worth failing the page for */ }
+        recCache.set(url, out);
+        return out;
     }
 
     async function parseRecommendations(html, selfUrl) {
@@ -801,33 +805,38 @@
 
         var top = picked.slice(0, 8);
 
-        // Four of those links are cast/creator picks the grid never shows, so their
-        // row would arrive as blank tiles. Ask each page for its own og:image —
-        // capped, in parallel, and cached, because this is a side dish, not the meal.
-        var need = top.filter(function (u) { return !byUrl[u]; });
-        var posters = {};
-        if (need.length && typeof http_get === 'function') {
-            // whatever has arrived in 4 s is used; a slow tile is better than a slow page
+        // Half of these links are cast/creator picks the grid never shows, so their
+        // row arrives blank; and the grid card carries a season badge but no status,
+        // which left every tile "ongoing" even for a 2017 show that is long finished.
+        // One cached fetch per page answers both. Whatever has arrived in 4 s is
+        // used: a slow tile is better than a slow page.
+        var meta = {};
+        if (top.length && typeof http_get === 'function') {
             await Promise.race([
-                Promise.all(need.map(async function (u) {
-                    try { posters[u] = await recPoster(u); } catch (e) { posters[u] = ''; }
+                Promise.all(top.map(async function (u) {
+                    try { meta[u] = await recMeta(u); } catch (e) { meta[u] = { poster: '', status: '' }; }
                 })),
                 pause(4000)
             ]);
         }
 
         return top.map(function (url) {
-            if (byUrl[url]) return toItem(byUrl[url]);        // the grid had the artwork
-            var title = allowed[url] || '';
-            var art = posters[url] || '';
-            return new MultimediaItem({
+            var m = meta[url] || { poster: '', status: '' };
+            var card = byUrl[url];
+            var title = card ? card.title : (allowed[url] || '');
+            var art = (card && card.poster) || m.poster || '';
+            var it = new MultimediaItem({
                 title: title,
                 url: url,
                 posterUrl: art || undefined,
                 bannerUrl: art || undefined,
-                type: recType(url, title),
+                type: card ? (card.type || recType(url, title)) : recType(url, title),
+                // a page that states nothing is a finished download page, not a live show
+                status: m.status || (card && card.status) || 'completed',
+                description: card ? tidyTags(card.tags || []).join(' · ') : undefined,
                 headers: { 'Referer': site() + '/' }
             });
+            return it;
         }).filter(function (it) { return it && it.url && it.title; });
     }
 
@@ -1107,7 +1116,9 @@
             // text; the captcha-capability half moves to the JS log (see hasCaptcha).
             var diagTags = ['b' + BUILD];
             if (pageError) diagTags.push('Page: ' + pageError);
-            trace('b' + BUILD + ' check=' + (typeof solveCaptcha === 'function' ? 'in-app' : 'none'));
+            // a headless CLI also has solveCaptcha (a mock), so this can only say
+            // whether the API exists — whether it is real is said when a token arrives
+            trace('b' + BUILD + ' captcha=' + (typeof solveCaptcha === 'function' ? 'api present' : 'none'));
 
             var item = {
                 title: title,
@@ -1288,6 +1299,8 @@
         return '';
     }
 
+    var mockSeen = false;
+
     async function captchaToken(siteKey, pageUrl, fresh) {
         if (!siteKey || typeof solveCaptcha !== 'function') return '';
         // A Turnstile token is minted for one page and spent by one request.
@@ -1300,6 +1313,14 @@
         var token;
         try { token = await solveCaptcha(siteKey, pageUrl); } catch (e) { return ''; }
         if (!token || typeof token !== 'string') return '';
+        // `skystream test` also exposes solveCaptcha — a mock that returns a fixed
+        // string. Every failure after that point is the mock's, not the plugin's,
+        // and reporting it as an app result wasted a round. Name it once.
+        if (/^mock[-_ ]?captcha/i.test(token) && !mockSeen) {
+            mockSeen = true;
+            trace('b' + BUILD + ' captcha=CLI mock (' + token.slice(0, 24) + ') — the file host ' +
+                  'and the play API reject it by design; only the app can prove those');
+        }
         tsTokens[cacheKey] = { token: token, until: Date.now() + TS_TTL };
         return token;
     }
@@ -1750,6 +1771,8 @@
             // the browser advice first: it is the only line here a person can act on
             var order = directNote ? [directNote].concat(notes.filter(function (n) { return n !== directNote; }))
                 : notes;
+            // a mock token explains every captcha failure after it — say it first
+            if (mockSeen) order = ['CLI mock captcha (test only)'].concat(order);
             var why = order.join(' · ');
             trace('b' + BUILD + ' nothing playable: ' + why);
             cb({
