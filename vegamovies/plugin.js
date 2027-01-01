@@ -945,10 +945,11 @@
                 var link = pageUrl(attr(tag, 'href'), seriesUrl);
                 if (!/^https:\/\/(?:www\.)?nexdrive\.[a-z.]+\//i.test(link)) return;
                 var label = text(a);
+                if (typeof label.normalize === 'function') label = label.normalize('NFKC');
 
                 // Every index page is still read so the episode list stays
                 // complete; the host restriction is applied in loadStreams.
-                if (!/v\s*-?\s*cloud|g\s*-?\s*direct|batch\s*\/\s*zip|download\s*now|episode\s*links|single\s+episodes?/i.test(label)) return;
+                if (!/v\s*-?\s*cloud|g\s*-?\s*direct|batch\s*\/\s*zip|download\s*now|episode\s*links|single\s+episodes?|\bepisodes\b/i.test(label)) return;
                 if (!groups.some(function (g) { return g.url === link; })) groups.push({ url: link, season: season, quality: q[1].toUpperCase(), start: range ? Number(range[1]) : 0, end: range ? Number(range[2]) : 0 });
             });
         });
@@ -988,7 +989,7 @@
                     // When the site offers a season file without individual episode
                     // headings, keep the season file as one item, not fake episodes.
                     var hasHost = extractLinks(page.html, page.group.url).some(function (link) {
-                        return isVCloud(link) || isFastDl(link) || isFilepress(link) || isVDrive(link);
+                        return isVCloud(link) || isHCloud(link) || isFastDl(link) || isFilepress(link) || isVDrive(link);
                     });
                     var pageTitle = text((page.html.match(/<title\b[^>]*>[\s\S]*?<\/title\s*>/i) || [])[0] || '');
                     if (hasHost && /\b(?:season\s*\d+|s0*\d+)\b/i.test(pageTitle)) seasonFiles.push(page.group);
@@ -998,7 +999,7 @@
             episodeHeads.forEach(function (ep, i) {
                 var end = i + 1 < episodeHeads.length ? episodeHeads[i + 1].start : page.html.length;
                 var links = extractLinks(page.html.slice(ep.end, end), page.group.url).filter(function (url) {
-                    return isVCloud(url) || isFastDl(url) || isFilepress(url) || isVDrive(url);
+                    return isVCloud(url) || isHCloud(url) || isFastDl(url) || isFilepress(url) || isVDrive(url);
                 });
                 add(page.group, ep.first, ep.last, links);
             });
@@ -1183,6 +1184,10 @@
     // domain family rather than one exact suffix.
     function isVCloud(url) {
         return /^https:\/\/(?:www\.)?vcloud\.[a-z.]+\//i.test(url || '');
+    }
+
+    function isHCloud(url) {
+        return /^https:\/\/(?:www\.)?hubcloud\.[a-z.]+\//i.test(url || '');
     }
 
     function isFastDl(url) {
@@ -1504,6 +1509,7 @@
         // never emitted as a stream; it is only an index page used while
         // discovering those two hosts.
         if (isVCloud(url)) return true;
+        if (isHCloud(url)) return true;
         if (isVDrive(url)) return true;
         return /^https:\/\/(?:www\.)?nexdrive\.[a-z.]+\/genxfm\d+\/?(?:[?#].*)?$/i.test(url);
     }
@@ -2023,22 +2029,23 @@
                 episodeLinks.forEach(function (entry) {
                     if (!entry || !entry.url) return;
 
-                    // Only two hosts are followed: V-Cloud and V-Drive.
+                    // Resolve V-Cloud, V-Drive and H-Cloud only.
                     // FilePress, FileBee, G-Direct/FastDL and redirect hops
                     // are ignored entirely.
-                    if (!isVCloud(entry.url) && !isVDrive(entry.url)) return;
+                    if (!isVCloud(entry.url) && !isHCloud(entry.url) && !isVDrive(entry.url)) return;
                     if (!nextHost(entry.url) && !isVDrive(entry.url)) return;
                     if (seenCandidates[entry.url]) return;
 
                     var entryQuality = String(entry.quality || 'Auto');
+                    var family = isVCloud(entry.url) ? 'vcloud' : isHCloud(entry.url) ? 'hcloud' : 'vdrive';
                     var sameQuality = validLinks.filter(function (item) {
-                        return item.quality === entryQuality;
+                        return item.quality === entryQuality && item.family === family;
                     }).length;
 
                     if (sameQuality >= 3) return;
 
                     seenCandidates[entry.url] = true;
-                    validLinks.push({ url: entry.url, quality: entryQuality });
+                    validLinks.push({ url: entry.url, quality: entryQuality, family: family });
                 });
 
                 validLinks.forEach(function (entry) {
@@ -2059,6 +2066,7 @@
                     var quality = String(entry.quality || 'Auto');
 
                     try {
+                        var cloudName = isHCloud(entry.url) ? 'H-Cloud' : 'V-Cloud';
                         var cloud = await withTimeout(
                             resolveVCloud(entry.url, quality, url),
                             75000,
@@ -2067,14 +2075,14 @@
 
                         if (!cloud.servers.length) {
                             failures++;
-                            console.error('V-Cloud page exposed no FSL/FSLv2/Pixel server');
+                            console.error(cloudName + ' page exposed no FSL/FSLv2/Pixel server');
                             return;
                         }
 
                         // Same size applies to every mirror of one file.
                         cloud.servers.forEach(function (server) {
                             var label = labelWithSize(
-                                'V-Cloud / ' + server.label + ' (' + quality + ')',
+                                cloudName + ' / ' + server.label + ' (' + quality + ')',
                                 cloud.size
                             );
 
@@ -2090,7 +2098,7 @@
                         });
                     } catch (error) {
                         failures++;
-                        console.error('V-Cloud resolution failed: ' + String(error));
+                        console.error((isHCloud(entry.url) ? 'H-Cloud' : 'V-Cloud') + ' resolution failed: ' + String(error));
                     }
                 }));
 
@@ -2099,7 +2107,8 @@
 
             } else if (isVDrive(url)) {
                 vdriveCandidates.push({ url: url, quality: 'Auto' });
-            } else if (isVCloud(url)) {
+            } else if (isVCloud(url) || isHCloud(url)) {
+                var singleCloudName = isHCloud(url) ? 'H-Cloud' : 'V-Cloud';
                 // A single V-Cloud page: pull its FSL / FSLv2 / Pixel mirrors.
                 try {
                     var single = await withTimeout(
@@ -2115,7 +2124,7 @@
                         found.push(new StreamResult({
                             url: server.url,
                             source: labelWithSize(
-                                'V-Cloud / ' + server.label + ' (' + initialQuality + ')',
+                                singleCloudName + ' / ' + server.label + ' (' + initialQuality + ')',
                                 single.size
                             ),
                             quality: initialQuality,
@@ -2151,7 +2160,7 @@
                     success: false,
                     errorCode: 'UNKNOWN_ERROR',
                     message:
-                        'No playable V-Cloud or V-Drive link could be ' +
+                        'No playable V-Cloud, V-Drive or H-Cloud link could be ' +
                         'resolved for this episode. V-Cloud may be blocked ' +
                         'by Cloudflare on this network.'
                 });
@@ -2175,6 +2184,12 @@
 
                     if (rankA !== rankB) return rankA - rankB;
 
+                    function hostRank(stream) {
+                        var source = String(stream.source || '');
+                        return /^V-Cloud\b/i.test(source) ? 0 : /^V-Drive\b/i.test(source) ? 1 : /^H-Cloud\b/i.test(source) ? 2 : 3;
+                    }
+                    var hostOrder = hostRank(a) - hostRank(b);
+                    if (hostOrder) return hostOrder;
                     var orderA = serverRank(a);
                     var orderB = serverRank(b);
 
