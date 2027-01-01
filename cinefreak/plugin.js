@@ -38,7 +38,7 @@
 
     // Bump on every shipped change: the details page shows it as a tag, so a
     // screenshot tells us which bundle the app is actually running.
-    var BUILD = 17;
+    var BUILD = 19;
 
     // What a caller should see when a step fails. The old code reported
     // `e.stack`, which the deploy step minifies into something like
@@ -443,6 +443,20 @@
         return m ? m[1] : '';
     }
 
+    /**
+     * The page carries `href="#cfClickPlay"` — its own "click here and the player
+     * starts" button. It is not a video, so it must never reach the player as a
+     * source: that is the "Not a video / Unplayable" row in another disguise.
+     */
+    function isRealLink(url, pageUrl) {
+        var u = String(url || '').trim();
+        if (!u || u.charAt(0) === '#') return false;
+        if (/cfClickPlay/i.test(u)) return false;
+        var base = String(pageUrl || '').split('#')[0];
+        if (base && u.split('#')[0] === base && u.indexOf('#') > -1) return false;
+        return true;
+    }
+
     function allMatches(re, s) {
         var out = [], m;
         re.lastIndex = 0;
@@ -714,17 +728,107 @@
     }
 
     /** "You May Also Like" block at the bottom of every detail page. */
-    function parseRecommendations(html, selfUrl) {
-        var i = html.search(/You May Also Like/i);
-        if (i < 0) return [];
-        var slice = html.slice(i, i + 40000);
-        var end = slice.indexOf('</main>');
-        if (end > 0) slice = slice.slice(0, end);
+    /**
+     * The page has two different things that look like recommendations:
+     *
+     *   * "Related on CineFreak" — other seasons/versions, same creator, same cast.
+     *     Genuinely about this title, but plain <li><a> links with no poster.
+     *   * a generic card grid ("You May Also Like") — posters included, but it is
+     *     the site's latest posts: a Bengali serial shows up under Money Heist.
+     *
+     * So: take the related section as the authority on WHAT is related, then read
+     * posters from the grid for those addresses. Anything in the grid that the
+     * related section did not name is dropped.
+     */
+    /** "series" or "movie" from what the link says — never left undefined */
+    function recType(url, title) {
+        var s = (url || '') + ' ' + (title || '');
+        return /full-series|web-series|\bseason\b|series|episode|k-?drama/i.test(s) ? 'series' : 'movie';
+    }
 
-        return parseCards(slice)
-            .filter(function (c) { return c.url !== selfUrl; })
-            .slice(0, 10)
-            .map(toItem);
+    // artwork for related links that the page's own card grid did not show
+    var posterCache = new Map();
+    async function recPoster(url) {
+        if (posterCache.has(url)) return posterCache.get(url);
+        var found = '';
+        try {
+            var res = await http_get(url, { 'User-Agent': UA, 'Accept': 'text/html', 'Referer': site() + '/' });
+            if (res && res.status >= 200 && res.status < 300) {
+                var h = String(res.body || '');
+                found = firstMatch(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)/i, h)
+                     || firstMatch(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i, h)
+                     || firstMatch(/<img[^>]+class=["'][^"']*wp-post-image[^"']*["'][^>]+src=["']([^"']+)/i, h)
+                     || '';
+            }
+        } catch (e) { found = ''; }
+        posterCache.set(url, found);
+        return found;
+    }
+
+    async function parseRecommendations(html, selfUrl) {
+        var relate = html.search(/Related on CineFreak/i);
+        var allowed = {};
+        var order = [];
+        if (relate > -1) {
+            var sec = html.slice(relate, relate + 30000);
+            var cut = sec.indexOf('</section>');
+            if (cut > 0) sec = sec.slice(0, cut);
+            allMatches(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g, sec).forEach(function (m) {
+                var url = abs(decode(m[1]));
+                var title = tidy(stripTags(m[2]));
+                if (!url || !title || url === selfUrl) return;
+                if (allowed[url]) return;
+                allowed[url] = title;
+                order.push(url);
+            });
+        }
+
+        var grid = [];
+        var i = html.search(/You May Also Like/i);
+        if (i > -1) {
+            var slice = html.slice(i, i + 40000);
+            var end = slice.indexOf('</main>');
+            if (end > 0) slice = slice.slice(0, end);
+            grid = parseCards(slice);
+        }
+
+        var byUrl = {};
+        grid.forEach(function (c) { byUrl[c.url] = c; });
+
+        var picked = order.length
+            ? order.filter(function (u) { return u !== selfUrl; })
+            : grid.map(function (c) { return c.url; }).filter(function (u) { return u !== selfUrl; });
+
+        var top = picked.slice(0, 8);
+
+        // Four of those links are cast/creator picks the grid never shows, so their
+        // row would arrive as blank tiles. Ask each page for its own og:image —
+        // capped, in parallel, and cached, because this is a side dish, not the meal.
+        var need = top.filter(function (u) { return !byUrl[u]; });
+        var posters = {};
+        if (need.length && typeof http_get === 'function') {
+            // whatever has arrived in 4 s is used; a slow tile is better than a slow page
+            await Promise.race([
+                Promise.all(need.map(async function (u) {
+                    try { posters[u] = await recPoster(u); } catch (e) { posters[u] = ''; }
+                })),
+                pause(4000)
+            ]);
+        }
+
+        return top.map(function (url) {
+            if (byUrl[url]) return toItem(byUrl[url]);        // the grid had the artwork
+            var title = allowed[url] || '';
+            var art = posters[url] || '';
+            return new MultimediaItem({
+                title: title,
+                url: url,
+                posterUrl: art || undefined,
+                bannerUrl: art || undefined,
+                type: recType(url, title),
+                headers: { 'Referer': site() + '/' }
+            });
+        }).filter(function (it) { return it && it.url && it.title; });
     }
 
     function isSeriesPage(html, href) {
@@ -880,11 +984,14 @@
             if (seen[id]) continue;
             seen[id] = 1;
 
-            var watch = anchorsWithClass(chunk, 'cfs-watch')[0];
-            var downloads = anchorsWithClass(chunk, 'cfs-dl').map(function (a) {
-                var q = tidy(stripTags(firstMatch(/<b>([\s\S]*?)<\/b>/, a.inner)));
-                return { url: a.href, label: q ? 'Download · ' + q : 'Download', kind: 'download' };
-            });
+            var watchAnchor = anchorsWithClass(chunk, 'cfs-watch')[0];
+            var watch = (watchAnchor && isRealLink(watchAnchor.href, pageUrl)) ? watchAnchor : null;
+            var downloads = anchorsWithClass(chunk, 'cfs-dl')
+                .filter(function (a) { return isRealLink(a.href, pageUrl); })
+                .map(function (a) {
+                    var q = tidy(stripTags(firstMatch(/<b>([\s\S]*?)<\/b>/, a.inner)));
+                    return { url: a.href, label: q ? 'Download · ' + q : 'Download', kind: 'download' };
+                });
 
             var streams = [];
             if (watch) streams.push({ url: watch.href, label: 'Watch Online', kind: 'watch' });
@@ -909,7 +1016,7 @@
     function streamResults(links, referer) {
         var seen = {};
         return (links || []).filter(function (l) {
-            if (!l.url || seen[l.url]) return false;
+            if (!l.url || seen[l.url] || !isRealLink(l.url)) return false;
             seen[l.url] = 1;
             return true;
         }).map(function (l) {
@@ -995,8 +1102,12 @@
             // from the URL rather than throwing before anything is shown
             if (!title) title = slugTitle(pageUrl);
 
-            var diagTags = ['Build ' + BUILD + (typeof solveCaptcha === 'function' ? ' · in-app check' : ' · no check')];
+            // which bundle is running — the whole point of a build marker is that a
+            // screenshot answers it. Kept to "b18" so it reads as a version, not debug
+            // text; the captcha-capability half moves to the JS log (see hasCaptcha).
+            var diagTags = ['b' + BUILD];
             if (pageError) diagTags.push('Page: ' + pageError);
+            trace('b' + BUILD + ' check=' + (typeof solveCaptcha === 'function' ? 'in-app' : 'none'));
 
             var item = {
                 title: title,
@@ -1086,7 +1197,7 @@
             step = 'recommendations';
             if (!item.title) throw new Error('no title and no usable slug for ' + pageUrl);
 
-            var recs = parseRecommendations(html, pageUrl);
+            var recs = await parseRecommendations(html, pageUrl);
             if (recs.length) item.recommendations = recs;
 
             cb({ success: true, data: new MultimediaItem(item) });
