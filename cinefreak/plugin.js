@@ -38,7 +38,7 @@
 
     // Bump on every shipped change: the details page shows it as a tag, so a
     // screenshot tells us which bundle the app is actually running.
-    var BUILD = 22;
+    var BUILD = 25;
 
     // What a caller should see when a step fails. The old code reported
     // `e.stack`, which the deploy step minifies into something like
@@ -926,6 +926,7 @@
 
         segments.forEach(function (seg) {
             var q = qualityFrom(seg.label);
+            if (!wantedQuality(q)) return;                 // 480p / 4K blocks: not listed
             anchorsWithClass(seg.block, 'dlbtn-watch').forEach(function (a) {
                 var label = q ? 'Watch Online · ' + q : 'Watch Online';
                 push(links, seen, a.href, label, 'watch');
@@ -994,13 +995,16 @@
             seen[id] = 1;
 
             var watchAnchor = anchorsWithClass(chunk, 'cfs-watch')[0];
-            var watch = (watchAnchor && isRealLink(watchAnchor.href, pageUrl)) ? watchAnchor : null;
+            var watch = (watchAnchor && isRealLink(watchAnchor.href, pageUrl) &&
+                         wantedQuality(stripTags(firstMatch(/<b>([\s\S]*?)<\/b>/, watchAnchor.inner)) ||
+                                       watchAnchor.inner)) ? watchAnchor : null;
             var downloads = anchorsWithClass(chunk, 'cfs-dl')
                 .filter(function (a) { return isRealLink(a.href, pageUrl); })
                 .map(function (a) {
                     var q = tidy(stripTags(firstMatch(/<b>([\s\S]*?)<\/b>/, a.inner)));
                     return { url: a.href, label: q ? 'Download · ' + q : 'Download', kind: 'download' };
-                });
+                })
+                .filter(function (d) { return wantedQuality(d.label); });
 
             var streams = [];
             if (watch) streams.push({ url: watch.href, label: 'Watch Online', kind: 'watch' });
@@ -1300,6 +1304,7 @@
     }
 
     var mockSeen = false;
+    var solveCount = 0;          // challenges the viewer actually had to answer
 
     async function captchaToken(siteKey, pageUrl, fresh) {
         if (!siteKey || typeof solveCaptcha !== 'function') return '';
@@ -1313,6 +1318,7 @@
         var token;
         try { token = await solveCaptcha(siteKey, pageUrl); } catch (e) { return ''; }
         if (!token || typeof token !== 'string') return '';
+        solveCount++;
         // `skystream test` also exposes solveCaptcha — a mock that returns a fixed
         // string. Every failure after that point is the mock's, not the plugin's,
         // and reporting it as an app result wasted a round. Name it once.
@@ -1437,6 +1443,17 @@
 
     var QUALITY_RE = /\b(4k|uhd|2160p?|1440p?|2k|1080p?|720p?|480p?|360p?)\b/i;
 
+    /**
+     * The qualities the plugin lists and follows: 720p and 1080p (build 24). 480p is
+     * too poor to watch on a phone and 4K is a 19 GB download, so neither belongs in
+     * the list; a row that names no quality at all is kept, because that is the only
+     * shape an old page uses for its single watch link.
+     */
+    function wantedQuality(label) {
+        var q = qualityOf(label);
+        return q === undefined || q === 720 || q === 1080;
+    }
+
     function qualityOf(label) {
         var m = QUALITY_RE.exec(label || '');
         if (!m) return undefined;
@@ -1458,21 +1475,38 @@
      * 1080p — a 19 GB 4K file is a poor default for streaming) and the best
      * "Download" for people who want the largest file.
      */
+    /**
+     * Which rows the plugin follows: the 720p and 1080p file pages, nothing else.
+     * 480p is left alone, and so is any 4K / "pack" row — those are the addresses a
+     * viewer on a phone will not use. Highest quality first, and one entry per
+     * address, because the same file page can appear as both a watch and a download.
+     */
+    var FOLLOW_QUALITIES = [1080, 720];
+
     function fileCandidates(links) {
-        var best = { watch: null, watchHd: null, download: null };
+        var out = [];
         (links || []).forEach(function (l) {
             if (!l || !l.url || !/cinecloud\.top\/f\//i.test(l.url)) return;
-            var kind = /watch online/i.test(l.label || '') ? 'watch' : 'download';
-            var q = qualityOf(l.label) || 0;
-            var cand = { url: l.url, label: l.label || '', kind: kind, quality: q, bytes: bytesOf(l.label) };
-            if (!best[kind] || q > best[kind].quality) best[kind] = cand;
-            if (kind === 'watch' && q <= 1080 && (!best.watchHd || q > best.watchHd.quality)) best.watchHd = cand;
+            var q = qualityOf(l.label);
+            if (FOLLOW_QUALITIES.indexOf(q) === -1) return;
+            out.push({
+                url: l.url,
+                label: l.label || '',
+                kind: /watch online/i.test(l.label || '') ? 'watch' : 'download',
+                quality: q,
+                bytes: bytesOf(l.label)
+            });
         });
-        if (best.watchHd) best.watch = best.watchHd;
-        var out = [];
-        if (best.watch) out.push(best.watch);
-        if (best.download && (!best.watch || best.download.url !== best.watch.url)) out.push(best.download);
-        return out;
+        // one row per quality: 1080p, then 720p. A title page lists many addresses
+        // (watch and download, plus every episode in a pack) and each one costs the
+        // viewer a real captcha, so two is the whole list.
+        var perQuality = {};
+        out.forEach(function (c) {
+            var held = perQuality[c.quality];
+            if (!held || (c.kind === 'watch' && held.kind !== 'watch')) perQuality[c.quality] = c;
+        });
+        return FOLLOW_QUALITIES.map(function (q) { return perQuality[q]; })
+            .filter(function (c) { return !!c; });
     }
 
     /** the server buttons an unlock answers with: [{url,label}] */
@@ -1502,9 +1536,13 @@
         // token was already spent (a retried request, a second tab, the app's
         // own probe). Solve a *fresh* one and post again before giving up.
         for (var attempt = 0; attempt < 2 && !buttons; attempt++) {
-            // a second solve costs the viewer a real captcha: at most one per call
+            // a second solve costs the viewer a real popup: only worth one when
+            // there is no other row left to try (build 25)
             if (attempt > 0) {
-                if (!budget || !(budget.retries > 0)) break;
+                if (!budget || !(budget.retries > 0)) {
+                    trace('b' + BUILD + ' not asking for a second check on this row — another row is next');
+                    break;
+                }
                 budget.retries -= 1;
             }
             var ts = await captchaToken(key, fileUrl, attempt > 0);
@@ -1720,9 +1758,11 @@
             // 1. the file host, unlocked with the app's captcha token (§12): the only
             //    route that yields a real file, checked before it is offered
             var made = [], notes = [];
-            // one extra captcha solve is allowed for the whole call, no more
-            var budget = { retries: 1 };
             var cands = fileCandidates(links);
+            // Every solve is a Cloudflare popup the viewer has to answer. One per
+            // row, and a retry only when there is no second row to try instead —
+            // so 1080p + 720p costs two popups, never three (build 25).
+            var budget = { retries: cands.length > 1 ? 0 : 1 };
             if (!cands.length) notes.push('no file links on the page');
             for (var i = 0; i < cands.length && made.length < 2; i++) {
                 var got = null;
@@ -1737,29 +1777,14 @@
                 }
             }
 
-            // 2. the site's own DIRECT player: no captcha at all (§16). Its note is
-            //    the one a person can act on (open that address in a browser), so it
-            //    leads the fallback row instead of trailing behind captcha errors.
-            var directNote = '';
-            if (!made.length) {
-                var direct = null, dDiag = {};
-                try { direct = await directStreams(pageUrl, html, dDiag); }
-                catch (e) { direct = null; dDiag.direct = (e && e.message) || 'threw'; }
-                if (direct && direct.length) made = direct;
-                else if (dDiag.direct) directNote = dDiag.direct;
-            }
-
-            // 3. the site's own player API, same token (§11)
-            if (!made.length) {
-                var played = null, diag = {};
-                try { played = await playerStreams(pageUrl, html, id, diag); }
-                catch (e) { played = null; diag.reason = (e && e.message) || 'threw'; }
-                if (played && played.length) made = played;
-                else notes.push('site player: ' + (diag.reason || 'no streams'));
-            }
-
-            trace('b' + BUILD + ' links=' + links.length + ' candidates=' + cands.length +
-                  ' unlocked=' + made.length + (notes.length ? ' notes=' + notes.join(' · ') : ''));
+            // 2. Nothing else is tried. The site's embedded player and its DIRECT
+            //    address are not followed at all: that is the page's own player link,
+            //    not a file, and it has been empty site-wide since 2026-12-18 (§25).
+            //    One honest source beats three that answer with a web page.
+            trace('b' + BUILD + ' links=' + links.length + ' following=' + FOLLOW_QUALITIES.join('/') +
+                  'p candidates=' + cands.length + ' captchas=' + solveCount +
+                  ' unlocked=' + made.length +
+                  (notes.length ? ' notes=' + notes.join(' · ') : ''));
 
             if (made.length) {
                 trace('b' + BUILD + ' serving ' + made.map(function (m) { return m.quality + ' ' + m.url; }).join(' | '));
@@ -1773,10 +1798,8 @@
             //    is what produced thirteen rows of "Not a video" / "Unplayable",
             //    a wall that hides the one piece of information that matters. One
             //    row, and its label is the reason.
-            // the browser advice first: it is the only line here a person can act on
-            var order = directNote ? [directNote].concat(notes.filter(function (n) { return n !== directNote; }))
-                : notes;
             // a mock token explains every captcha failure after it — say it first
+            var order = notes;
             if (mockSeen) order = ['CLI mock captcha (test only)'].concat(order);
             var why = order.join(' · ');
             trace('b' + BUILD + ' nothing playable: ' + why);
