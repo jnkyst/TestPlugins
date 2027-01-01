@@ -1704,10 +1704,10 @@ return (
 /^https:\/\/[A-Za-z0-9-]+\.r2\.cloudflarestorage\.com\//i.test(url) ||
 /^https:\/\/(?:[A-Za-z0-9-]+\.)+(?:googleusercontent|googlevideo)\.com\//i.test(url) ||
 // MovieLinkBD's FSL mirror serves the file straight from a CDN
-	// worker (/d/<token>, video with Range support). The worker host
+	// worker (/d/<token>, video with Range support) or player proxy (/p/<token>). The worker host
 	// rotates over time (workers.dev -> fsl.* -> cdn.fnckcdn.com), so
-	// accept any host serving a /d/<token> deep link of real length.
-	/^https:\/\/[^\/\s]+\/d\/[A-Za-z0-9._~%-]{16,}\/?(?:[?#].*)?$/i.test(url)
+	// accept any host serving a /d/<token> or /p/<token> deep link of real length.
+	/^https:\/\/[^\/\s]+\/[dp]\/[A-Za-z0-9._~%-]{16,}\/?(?:[?#].*)?$/i.test(url)
 );
 }
 
