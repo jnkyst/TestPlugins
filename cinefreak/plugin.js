@@ -38,7 +38,7 @@
 
     // Bump on every shipped change: the details page shows it as a tag, so a
     // screenshot tells us which bundle the app is actually running.
-    var BUILD = 28;
+    var BUILD = 36;
 
     // What a caller should see when a step fails. The old code reported
     // `e.stack`, which the deploy step minifies into something like
@@ -55,7 +55,9 @@
     function bodyHint(res) {
         var b = String((res && (res.body || res.data)) || '');
         if (!b) return '';
-        return b.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+        return b.replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
     }
 
     /** dodge a cache entry poisoned against one exact URL */
@@ -520,8 +522,16 @@
         return items;
     }
 
-    function detectType(title, tags, innerHtml) {
+    function detectType(title, tags, innerHtml, url) {
         var hay = (tags || []).join(' ') + ' ' + title;
+
+        // The slug is the site's own admission: /…-full-series-download/, /season-2/,
+        // /…-web-series…. The rail has no type badge, so without this every series in
+        // the Top 30 was drawn as a movie (b31).
+        if (url) {
+            if (/series|web-?series|\/season-?\d|season-\d/i.test(url)) return 'series';
+            if (/full-movie|\/movie/i.test(url)) return 'movie';
+        }
 
         // a "single drama" (Bangla natok / telefilm) is one video, not a season
         if (/\b(single drama|natok|tele-?film)\b/i.test(hay) && !/\bseason\s*\d+/i.test(title)) return 'movie';
@@ -545,19 +555,99 @@
 
     // ------------------------------------------------------------------ getHome
 
+    /**
+     * The site's own ranking: `<ol id="cftRail">` on the home page (10 cards) and on
+     * /top-30/ (all 30). Each card carries a rank, a year and its quality chips —
+     * far better metadata than the generic grids, and the only honest "trending"
+     * the site publishes.
+     */
+    function parseTop30(html) {
+        var start = html.indexOf('id="cftRail"');
+        if (start < 0) return [];
+        var end = html.indexOf('</ol>', start);
+        var block = html.slice(start, end > start ? end : start + 40000);
+
+        var out = [], re = /<a\b([^>]*class="[^"]*cft-c[^"]*"[^>]*)>([\s\S]*?)<\/a>/gi, m;
+        while ((m = re.exec(block))) {
+            var href = abs(attr(m[1], 'href'));
+            if (!href) continue;
+            var inner = m[2];
+            var title = tidy(stripTags(firstMatch(/<span class="cft-i">\s*<b>([\s\S]*?)<\/b>/, inner)));
+            // "2026 · Season 20": the year leads, the season rides along
+            var yearRaw = tidy(stripTags(firstMatch(/<span class="cft-y">([\s\S]*?)<\/span>/, inner)));
+            var ym = /^(\d{4})/.exec(yearRaw);
+            var year = ym ? ym[1] : '';
+            var extra = yearRaw.replace(/^\d{4}\s*[·\-]?\s*/, '').trim();
+            if (!title) continue;
+            var poster = bigPoster(firstMatch(/<img[^>]*class="[^"]*cft-p[^"]*"[^>]*src="([^"]+)"/, inner) ||
+                                   firstMatch(/<img[^>]+src="([^"]+)"/, inner));
+            var chips = allMatches(/<em>([\s\S]*?)<\/em>/g, inner)
+                .map(function (x) { return tidy(stripTags(x[1])); })
+                .filter(function (x) { return !!x; });
+            if (extra) chips.unshift(extra);
+            var shown = year && title.indexOf('(' + year + ')') === -1 ? title + ' (' + year + ')' : title;
+            out.push({
+                title: displayTitle(shown) || shown,
+                url: href,
+                poster: posterOr(poster),
+                tags: chips,
+                type: detectType(shown, chips, inner, href),
+                trending: true
+            });
+        }
+        return out;
+    }
+
+    /**
+     * /wp-json/cf/v1/recent — what changed in the last day: new episodes, finished
+     * series, fresh uploads. Its links live on another mirror (cinefreak.net), so the
+     * host is rewritten to the manifest's own base before it reaches the app.
+     */
+    function parseRecent(json, base) {
+        var items = (json && json.items) || [];
+        return items.map(function (it) {
+            if (!it || !it.link || !it.title) return null;
+            var url = String(it.link).replace(/^https?:\/\/[^/]+/i, site());
+            var tags = [it.type === 'Series' ? 'WEB-Series' : 'Movies'];
+            if (it.tag) tags.push(tidy(stripTags(it.tag)));
+            if (it.sub) tidy(stripTags(it.sub)).split('·').forEach(function (t) { if (t) tags.push(tidy(t)); });
+            return {
+                title: displayTitle(it.title) || tidy(it.title),
+                url: url,
+                poster: posterOr(bigPoster(it.poster)),
+                tags: tags,
+                type: detectType(tidy(it.title), tags, '', url) === 'series' || it.type === 'Series'
+                    ? 'series' : 'movie'
+            };
+        }).filter(function (x) { return !!x && x.url; });
+    }
+
     async function getHome(cb) {
         try {
             var homeHtml = await fetchText(site() + '/');
             var all = parseCards(homeHtml);
+            var home = {};
 
-            var trending = all.filter(function (c) { return c.trending; });
-            // the home page does not label every trending card – fall back to the newest uploads
-            if (trending.length < 6) trending = all.slice(0, 12);
+            // ranked "Top 30 This Month": the rail on the home page first (10 cards),
+            // then the full /top-30/ page when it answers (b30)
+            var top = parseTop30(homeHtml);
+            try {
+                var topPage = await fetchText(site() + '/top-30/');
+                var full = parseTop30(topPage);
+                if (full.length > top.length) top = full;
+            } catch (e) { /* the rail alone is enough */ }
+            if (!top.length) top = all.slice(0, 12);      // site redesign: keep a row
+            home['Top 30 This Month'] = top.slice(0, 30).map(toItem);
 
-            var home = {
-                'Trending': trending.slice(0, 15).map(toItem),
-                'Latest Releases': all.slice(0, 30).map(toItem)
-            };
+            // what changed today, from the site's own feed
+            try {
+                var feed = parseJson((await requestGet(site() + '/wp-json/cf/v1/recent',
+                    { 'User-Agent': UA, 'Accept': 'application/json' })).body);
+                var fresh = parseRecent(feed);
+                if (fresh.length) home['Last 24 hours'] = fresh.map(toItem);
+            } catch (e) { /* the feed is a bonus row, not a requirement */ }
+
+            home['Latest Releases'] = all.slice(0, 30).map(toItem);
 
             // extra rows: category pages, fetched in parallel and skipped when they fail
             var rows = await Promise.allSettled(HOME_ROWS.map(function (r) {
@@ -583,11 +673,17 @@
      * A POST {st:1} returns a short-lived key that is sent as X-CF-ST; the key is
      * optional in practice, so the plugin works either way.
      */
+    var tokenDead = false;      // set once /search-api.php stops returning a key
+
     async function searchApi(query, page) {
         var base = site() + '/search-api.php';
         var key = '';
 
+        // The POST only mints the X-CF-ST key, and this origin answers {"k":""} — an empty
+        // key that is then never sent. Keep asking while it hands out something, and stop
+        // asking for the rest of the session once it does not: one less round trip to reset.
         try {
+            if (!tokenDead) {
             var formHeaders = headers(site() + '/fast-search/');
             formHeaders['Content-Type'] = 'application/x-www-form-urlencoded';
             formHeaders['Accept'] = 'application/json';
@@ -595,6 +691,8 @@
 
             var tok = await requestPost(base, formHeaders, 'st=1');
             key = parseJson(tok.body).k || '';
+            if (!key) tokenDead = true;
+            }
         } catch (e) { /* the key is optional – search works without it */ }
 
         var q = String(query);
@@ -605,16 +703,39 @@
         h['Accept'] = 'application/json';
         if (key) h['X-CF-ST'] = key;
 
-        var res = await requestGet(url, h);
-        if (res.status && res.status >= 400) throw new Error('HTTP ' + res.status + ' from the search API');
-        var json = parseJson(res.body);
-
-        if (json && json.renew && key) {          // key went stale – retry once without it
-            delete h['X-CF-ST'];
-            res = await requestGet(url + '&_r=1', h);
-            json = parseJson(res.body);
+        // b32: this used to be ONE bare requestGet(). On the phone the bridge reports a
+        // connection reset as `status 500` (see the getHome log: "HTTP 500 on try 1 of 4 ·
+        // read ECONNRESET"), so a single dropped socket failed the whole search with
+        // "HTTP 500 from the search API" — while the very same URL answers 200 here, even
+        // for a misspelled query. fetchText() already carries the 4-step ladder, the
+        // cache-buster on the later tries and the "other HTTP stack" fallback, so route
+        // search through it instead of hand-rolling a second, weaker path.
+        var body = '';
+        try {
+            body = await fetchText(url, site() + '/fast-search/');
+        } catch (e) {
+            // the ladder is spent; one plain try can still win if only the buster URLs were bad
+            var last = await requestGet(url, h);
+            body = (last && last.body) || '';
+            if (!body) throw e;
         }
-        return json || {};
+
+        var json = parseJson(body);
+
+        if (json && json.renew && key) {          // key went stale – retry without it
+            delete h['X-CF-ST'];
+            var again = await requestGet(url + '&_r=1', h);
+            json = parseJson((again && again.body) || '');
+        }
+
+        // A body that parses to no `results` array is not an empty result set, it is a
+        // page we failed to understand — say so instead of reporting "nothing found".
+        if (!json || !Array.isArray(json.results)) {
+            var hint = (body && body.charAt(0) !== '{' && body.charAt(0) !== '[')
+                ? ' (' + shortMsg(body) + ')' : '';
+            throw new Error('the search API returned no results array' + hint);
+        }
+        return json;
     }
 
     async function search(query, cb) {
@@ -991,8 +1112,6 @@
             var rawNum = parseInt(firstMatch(/(\d+)/, epLabel), 10);
             var epNum = isNaN(rawNum) ? (episodes.length + 1) : rawNum;
             var id = key || ('s' + season + 'e' + epNum);
-            if (seen[id]) continue;
-            seen[id] = 1;
 
             var watchAnchor = anchorsWithClass(chunk, 'cfs-watch')[0];
             var watch = (watchAnchor && isRealLink(watchAnchor.href, pageUrl) &&
@@ -1010,11 +1129,31 @@
             if (watch) streams.push({ url: watch.href, label: 'Watch Online', kind: 'watch' });
             downloads.forEach(function (d) { streams.push(d); });
 
+            // "Episodes 01-04" is ONE file, and the page says so in as many words:
+            // the section is titled "Combo Pack · several episodes in one file" and the
+            // row's own meta reads "4 episodes in one file". b33: this used to be split
+            // into four rows carrying the same three links, so tapping "Episode 03"
+            // played a file that starts at Episode 01 — nine rows for a season the site
+            // publishes as two. One row per pack, and the label admits it is a pack.
+            var range = /(\d{1,3})\s*[-\u2013]\s*(\d{1,3})\s*$/i.exec(epLabel || '') ||
+                        /e(\d{1,3})\s*-\s*(\d{1,3})$/i.exec(key || '');
+            var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+            var from = range ? parseInt(range[1], 10) : epNum;
+            var to = range ? parseInt(range[2], 10) : epNum;
+            var epSeason = isNaN(rowSeason) ? season : rowSeason;
+
+            var rowKey = id;
+            if (seen[rowKey]) continue;
+            seen[rowKey] = 1;
+            var rowName = (to > from)
+                ? ('Episodes ' + pad(from) + '-' + pad(to) + ' · one file')
+                : (epLabel || ('Episode ' + epNum));
             episodes.push({
                 id: id,
-                season: isNaN(rowSeason) ? season : rowSeason,
-                episode: epNum,
-                name: epName ? (epLabel || ('Episode ' + epNum)) + ' · ' + epName : (epLabel || ('Episode ' + epNum)),
+                key: rowKey,
+                season: epSeason,
+                episode: from,
+                name: epName ? rowName + ' · ' + epName : rowName,
                 streams: streams
             });
         }
@@ -1365,6 +1504,9 @@
         }
         var any = MEDIA_RE.exec(t);
         if (any) return any[1].indexOf('//') === 0 ? 'https:' + any[1] : any[1];
+        // instant links: a long opaque token on a CDN or a Worker IS the file
+        var instant = /https?:\/\/(?:cdn\.vidzer\.me|[a-z0-9.-]+\.workers\.dev)\/[A-Za-z0-9_\-]{100,}/i.exec(t);
+        if (instant) return instant[0];
         return '';
     }
 
@@ -1382,6 +1524,12 @@
      * header set that worked, else null. Redirectors (cinecloud's server buttons 307
      * to the file) are followed by the transport, so this sees the final answer.
      */
+    var lastProbe = null;       // the last response that did not answer like a video (b34)
+    // b36: the r2 "bucket cannot be viewed" sentence sits at byte ~1 470, behind a <style>
+    // block, so a 400-byte window never saw it and b34's placeholder branch never fired on
+    // the phone. Keep enough body to reach it, and read it with the markup stripped.
+    var PROBE_KEEP = 8000;
+
     async function probeMedia(url, referer) {
         var tries = [
             { 'User-Agent': UA, 'Accept': '*/*', 'Referer': referer || (site() + '/'), 'Range': 'bytes=0-1023' },
@@ -1390,8 +1538,18 @@
         ];
         for (var i = 0; i < tries.length; i++) {
             var res = null;
-            try { res = await requestGet(url, tries[i]); } catch (e) { res = null; }
-            if (!res || !res.status || res.status >= 400) continue;
+            try { res = await requestGet(url, tries[i]); } catch (e) {
+                res = null;
+                lastProbe = { url: url, status: 0, type: '', body: '',
+                              err: (e && e.message) || String(e) };
+            }
+            if (!res || !res.status || res.status >= 400) {
+                if (res && res.status) {
+                    lastProbe = { url: url, status: res.status, type: headerOf(res, 'content-type'),
+                                  body: String(res.body || '').slice(0, PROBE_KEEP) };
+                }
+                continue;
+            }
             var type = headerOf(res, 'content-type').toLowerCase();
             var head = String(res.body || '').slice(0, 64);
             // a transport that does not follow redirects hands back the 307 itself:
@@ -1408,8 +1566,38 @@
                 if (tries[i].Referer) hdrs.Referer = tries[i].Referer;
                 return { headers: hdrs, size: sizeFrom(res) };
             }
+            lastProbe = { url: url, status: res.status, type: headerOf(res, 'content-type'),
+                          body: String(res.body || '').slice(0, PROBE_KEEP) };
         }
         return null;
+    }
+
+    var CSRF_META_RE = /<meta[^>]+name=["']?(X-CSRF-TOKEN|csrf[^"'>]*)["']?[^>]+content=["']([^"']+)["']/i;
+
+    /**
+     * A player page that carries `needTs = false` answers a plain `a=play` — the
+     * site's own way of saying "no timestamp needed here". Asking costs one request
+     * and saves the viewer a whole Cloudflare popup (§31).
+     */
+    async function playerWithoutCheck(playerUrl, page) {
+        var api = firstMatch(/apiUrl\s*[:=]\s*["']([^"']+)["']/, page);
+        api = api ? absTo(playerUrl, api) : playerUrl;
+        var csrf = CSRF_META_RE.exec(page);
+        var body = 'a=play' + (csrf ? '&' + encodeURIComponent(csrf[1]) + '=' + encodeURIComponent(csrf[2]) : '');
+        var out;
+        try {
+            out = await requestPost(api, {
+                'User-Agent': UA,
+                'Accept': 'application/json, text/plain, */*',
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-CSRF-Token': csrf ? csrf[2] : '',
+                'Referer': playerUrl
+            }, body);
+        } catch (e) { return ''; }
+        var hit = pickMedia((out && out.body) || '');
+        if (hit) trace('b' + BUILD + ' player needs no check: ' + shortAddr(hit));
+        return hit;
     }
 
     /** read the media URL out of a hub.vidzer.me / streambox.one player page */
@@ -1420,6 +1608,10 @@
         if (/^\s*#EXTM3U/.test(page)) return playerUrl;       // the address IS the playlist
         var media = pickMedia(page);
         if (media && media !== playerUrl) return media;
+        if (/needTs\s*=\s*false/i.test(page)) {
+            var opened = await playerWithoutCheck(playerUrl, page);
+            if (opened) return opened;
+        }
         if (depth < 1) {                                      // one embedded player deep
             var ifr = /<iframe[^>]+src=["']([^"']+)["']/i.exec(page);
             if (ifr) {
@@ -1442,6 +1634,55 @@
     // playable stream in its own right — no need to dig out the final address.
 
     var QUALITY_RE = /\b(4k|uhd|2160p?|1440p?|2k|1080p?|720p?|480p?|360p?)\b/i;
+
+    /**
+     * What the file host serves when its own check has not been passed (b34).
+     *
+     * With an invalid token every one of the ten unlock buttons points at the same
+     * artefact — https://pub-<id>.r2.dev/CINEFREAK.NET%20-%20Watch%20Online%20(HD).mp4 —
+     * and that bucket answers 403 "This bucket cannot be viewed … not publicly
+     * accessible". So the buttons are not pages, and they are not the film: they are
+     * one placeholder file that nobody can fetch. Calling that "servers are pages,
+     * not files" sent the reader looking for a parser bug that does not exist.
+     */
+    /**
+     * Why a server button did not become a stream, in one sentence (b35).
+     *
+     * The phone gives us nothing but the label, and b34's label assumed the placeholder —
+     * which was wrong on the device, because the probe there never even got a reply. So:
+     * name the failure we actually saw, keep the fourth case honest, and let the trace line
+     * carry the status and the first words of the body.
+     */
+    function probeWhy(probe, label) {
+        if (!probe) return 'no answer from the server' + (label ? ' · ' + label : '');
+        if (!probe.status) {
+            return 'no answer from the server' +
+                (probe.err ? ' (' + shortMsg(probe.err) + ')' : '') + (label ? ' · ' + label : '');
+        }
+        if (isHostPlaceholder(probe.body, probe.url)) {
+            return 'the host served its placeholder, not the film (it needs the app\'s own check)';
+        }
+        if (/Just a moment|Enable JavaScript and cookies|cf-challenge|challenge-platform|Attention Required/i
+            .test(String(probe.body || ''))) {
+            return 'the host answered with a check page, not the film' + (label ? ' · ' + label : '');
+        }
+        return 'servers are pages, not files' + (label ? ' · ' + label : '') +
+            (probe.status ? ' (HTTP ' + probe.status + (probe.type ? ' ' + String(probe.type).split(';')[0] : '') + ')' : '');
+    }
+
+    /** cinecloud.top/f/BM9SzWfok… → the host plus enough of the id to find it in the log */
+    function probeLabel(url) {
+        var m = /^https?:\/\/([^/]+)\/(?:f\/)?([A-Za-z0-9_\-]*)$/.exec(String(url || ''));
+        if (!m) return shortMsg(String(url || ''));
+        return m[1] + '/…' + m[2].slice(-10);
+    }
+
+    function isHostPlaceholder(body, url) {
+        var raw = String(body || '');
+        var hay = raw + ' ' + stripTags(raw) + ' ' + String(url || '');
+        return /This bucket cannot be viewed|not publicly accessible at this URL|CINEFREAK\.NET\s*-\s*Watch Online/i
+            .test(hay);
+    }
 
     /**
      * The qualities the plugin lists and follows: 720p and 1080p (build 24). 480p is
@@ -1509,13 +1750,129 @@
             .filter(function (c) { return !!c; });
     }
 
-    /** the server buttons an unlock answers with: [{url,label}] */
+    // The unlock answer is a list of buttons from several different hosts. Their CSS
+    // class is the site telling us which one it is (the CloudStream extension maps
+    // exactly these, §31 — btn-cloud/btn-instant/btn-fastvz/btn-pixel), so read the
+    // class as well as the label instead of guessing from "Stream Online" alone.
+    var SERVER_HOST_RE = /^https?:\/\/(?:[a-z0-9-]+\.)*(?:hubcloud|hubdrive|neodrive|streambox|vidzer|pixeldrain|gofile|hubcdn)\.[a-z]/i;
+
+    function classifyServer(cls, label) {
+        cls = String(cls || ''); label = String(label || '');
+        if (/btn-fastvz/i.test(cls) || /FAST CLOUD \[VZ\]/i.test(label)) return 'vidzer';
+        if (/btn-pixel/i.test(cls) || /pixeldrain/i.test(label)) return 'pixel';
+        if (/btn-instant2/i.test(cls) || /Instant Download \[V2\]/i.test(label)) return 'hc2';
+        if (/btn-instant/i.test(cls) || /Instant Download/i.test(label)) return 'hc';
+        if (/btn-cloud/i.test(cls) || /\bResumable\b/i.test(label)) return 'hc';
+        if (/btn-fastcdn|btn-fast(?!vz)/i.test(cls) || /FAST CLOUD|\[FSL\]/i.test(label)) return 'fast';
+        if (/btn-stream/i.test(cls) || /stream online/i.test(label)) return 'stream';
+        return 'other';
+    }
+
+    /** the server buttons an unlock answers with: [{url,label,cls,host}] */
     function unlockButtons(html) {
-        var out = [], re = /<a[^>]*href="(\/f\/[A-Za-z0-9_\-]+)"[^>]*>([\s\S]*?)<\/a>/gi, m;
+        var out = [], seen = {}, re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi, m;
         while ((m = re.exec(html || ''))) {
-            out.push({ url: 'https://cinecloud.top' + m[1], label: tidy(stripTags(m[2])) });
+            var at = m[1];
+            var label = tidy(stripTags(m[2]));
+            var href = attr(at, 'href') || attr(at, 'hx-get') || '';
+            var token = /^\/f\/([A-Za-z0-9_\-]+)$/.exec(href);
+            var full = token ? 'https://cinecloud.top' + href
+                : (/^https?:\/\//.test(href) ? decode(unescapeUrl(href)) : '');
+            if (!full) continue;
+            if (!token && !SERVER_HOST_RE.test(full)) continue;   // nav, Telegram, adverts
+            if (seen[full]) continue;
+            seen[full] = 1;
+            var cls = attr(at, 'class') || '';
+            out.push({
+                url: full,
+                label: label,
+                cls: cls,
+                host: classifyServer(cls, label),
+                hx: !!attr(at, 'hx-get')
+            });
         }
         return out;
+    }
+
+    /**
+     * The tail such a page appends to its own href, verbatim from the extension:
+     *   getElementById("x").href += "&t=" + new Date().getMinutes()
+     * The href in the HTML is therefore incomplete, which is why a plain scrape of
+     * those pages yields dead addresses (§31). Returns ["&t=42", …].
+     */
+    function hrefTails(html, now) {
+        var out = [], re = /href\s*\+=\s*["']([^"']*)["']\s*\+\s*new Date\(\)\.(getTime|getMinutes)\(\)/gi, m;
+        while ((m = re.exec(html || ''))) {
+            var d = new Date(now || Date.now());
+            out.push(m[1] + (m[2] === 'getTime' ? d.getTime() : d.getMinutes()));
+        }
+        return out;
+    }
+
+    /** file candidates on a server/download page: [{url}] or [{hx}] */
+    function hostCandidates(pageUrl, html) {
+        var out = [], seen = {}, re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi, m;
+        var tails = hrefTails(html);
+        var add = function (item) {
+            var k = item.hx || item.url;
+            if (!k || seen[k]) return;
+            seen[k] = 1;
+            out.push(item);
+        };
+        while ((m = re.exec(html || ''))) {
+            var at = m[1];
+            var label = tidy(stripTags(m[2]));
+            var href = attr(at, 'href');
+            var hx = attr(at, 'hx-get');
+            var cls = attr(at, 'class') || '';
+            var id = attr(at, 'id') || '';
+            var looks = id === 'download' || /download|hubcloud\.php|gamerxyt|workers\.dev|cdn\.vidzer|fa-file-download/i
+                .test(href + ' ' + cls + ' ' + label);
+            if (href && looks) {
+                var full = absTo(pageUrl, decode(unescapeUrl(href)));
+                tails.forEach(function (t) { add({ url: full + t }); });
+                add({ url: full });
+            }
+            if (hx) add({ hx: absTo(pageUrl, decode(unescapeUrl(hx))) });
+        }
+        return out;
+    }
+
+    /** follow a server page to something that really answers like a video */
+    async function deepServer(addr, referer) {
+        var page;
+        try { page = await fetchText(addr, referer); } catch (e) { return null; }
+        if (!page || page.length < 80) return null;
+
+        var found = pickMedia(page);
+        if (found && found !== addr) {
+            var ok = await probeMedia(found, addr);
+            if (ok) return { url: found, check: ok };
+        }
+
+        var cands = hostCandidates(addr, page);
+        for (var i = 0; i < cands.length && i < 6; i++) {
+            var c = cands[i];
+            var target = '';
+            if (c.hx) {
+                var res = null;
+                try {
+                    res = await requestGet(c.hx, {
+                        'User-Agent': UA, 'HX-Request': 'true', 'Accept': '*/*', 'Referer': addr
+                    });
+                } catch (e) { res = null; }
+                var redirect = (res && headerOf(res, 'hx-redirect')) || '';
+                target = pickMedia((res && res.body) || '') || (redirect ? absTo(addr, redirect) : '');
+                if (!target) continue;
+            } else {
+                target = c.url;
+            }
+            var check = await probeMedia(target, addr);
+            if (!check) continue;
+            trace('b' + BUILD + ' host link ' + shortAddr(target) + (c.hx ? ' (htmx)' : ''));
+            return { url: target, check: check };
+        }
+        return null;
     }
 
     /**
@@ -1631,12 +1988,15 @@
         // "served a page, not a video" in the app (§29). So each address is probed,
         // and if it answers with HTML it is opened once to look for the media inside
         // (`#EXTM3U`, a jwplayer source, an iframe). Three servers at most.
-        var order = [];
-        buttons.forEach(function (b) {
-            if (/stream online|instant/i.test(b.label)) order.push(b);
+        // stream / instant first (proven to unlock), then the hubcloud family, then
+        // whatever the site calls the rest. The class decides, not the wording (§31).
+        var rank = { stream: 0, hc: 1, hc2: 1, fast: 2, vidzer: 3, pixel: 4, other: 5 };
+        var order = buttons.slice().sort(function (a, b) {
+            return (rank[a.host] === undefined ? 9 : rank[a.host]) -
+                   (rank[b.host] === undefined ? 9 : rank[b.host]);
         });
         buttons.forEach(function (b) {
-            if (order.indexOf(b) === -1) order.push(b);
+            if (!b.host && /stream online|instant/i.test(b.label) && order.indexOf(b) === -1) order.unshift(b);
         });
 
         var seenAddr = {}, lastWhy = 'served a page, not a video';
@@ -1648,10 +2008,18 @@
             // Where each server actually pointed. A dump of this line is the whole
             // difference between "the host is odd" and "the host is wrong" (§30).
             trace('b' + BUILD + ' server ' + (i + 1) + ': ' + shortAddr(addr) +
-                  ' (' + String(order[i].label || 'server').slice(0, 24) + ')');
+                  ' (' + String(order[i].label || 'server').slice(0, 24) + ')' +
+                  (order[i].host && order[i].host !== 'other' ? ' [' + order[i].host + ']' : ''));
 
             var mediaUrl = addr;
             var check = await probeMedia(mediaUrl, fileUrl);
+            if (!check) {
+                // the server page itself: its own download buttons, htmx answers, and
+                // the minute-tail those pages append to their hrefs (§31)
+                var host = null;
+                try { host = await deepServer(addr, fileUrl); } catch (e) { host = null; }
+                if (host) { mediaUrl = host.url; check = host.check; }
+            }
             if (!check) {
                 var deep = '';
                 try { deep = await mediaFromPlayer(addr, fileUrl, 1); } catch (e) { deep = ''; }
@@ -1661,8 +2029,14 @@
                 }
             }
             if (!check) {
-                lastWhy = 'servers are pages, not files' +
-                    (firstServer ? ' · ' + firstServer : '');
+                lastWhy = probeWhy(lastProbe, firstServer);
+                // and say it out loud once per candidate: the next run should not have to guess
+                trace('b' + BUILD + ' probe ' + probeLabel(addr) + ': ' +
+                      (lastProbe ? 'HTTP ' + lastProbe.status + ' ' +
+                          String(lastProbe.type || '').split(';')[0] +
+                          (lastProbe.err ? ' ' + shortMsg(lastProbe.err)
+                                         : (bodyHint(lastProbe) ? ' · ' + bodyHint(lastProbe).slice(0, 60) : ''))
+                                  : 'no reply'));
                 continue;
             }
 
