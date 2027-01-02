@@ -38,7 +38,7 @@
 
     // Bump on every shipped change: the details page shows it as a tag, so a
     // screenshot tells us which bundle the app is actually running.
-    var BUILD = 36;
+    var BUILD = 37;
 
     // What a caller should see when a step fails. The old code reported
     // `e.stack`, which the deploy step minifies into something like
@@ -1724,28 +1724,37 @@
      */
     var FOLLOW_QUALITIES = [1080, 720];
 
+    var candStats = { watchSkipped: 0 };   // what b37 refused to follow, for the log
+
+    /**
+     * The only addresses this plugin follows (b37, by request): the **Download** rows'
+     * cinecloud file pages.
+     *
+     * `Watch Online` is the site's own embedded player. It used to be allowed to win a
+     * quality slot over a download row, which meant an "online player" page could be the
+     * thing we unlocked. It is now never followed: 720p and 1080p download pages only.
+     * If a page offers *only* a watch link, the plugin says so instead of quietly using it.
+     */
     function fileCandidates(links) {
         var out = [];
+        candStats.watchSkipped = 0;
         (links || []).forEach(function (l) {
             if (!l || !l.url || !/cinecloud\.top\/f\//i.test(l.url)) return;
+            if (/watch online/i.test(l.label || '')) { candStats.watchSkipped++; return; }
             var q = qualityOf(l.label);
             if (FOLLOW_QUALITIES.indexOf(q) === -1) return;
             out.push({
                 url: l.url,
                 label: l.label || '',
-                kind: /watch online/i.test(l.label || '') ? 'watch' : 'download',
+                kind: 'download',
                 quality: q,
                 bytes: bytesOf(l.label)
             });
         });
-        // one row per quality: 1080p, then 720p. A title page lists many addresses
-        // (watch and download, plus every episode in a pack) and each one costs the
-        // viewer a real captcha, so two is the whole list.
+        // one row per quality: 1080p, then 720p. A title page lists many addresses and
+        // each one costs the viewer a real captcha, so two is the whole list.
         var perQuality = {};
-        out.forEach(function (c) {
-            var held = perQuality[c.quality];
-            if (!held || (c.kind === 'watch' && held.kind !== 'watch')) perQuality[c.quality] = c;
-        });
+        out.forEach(function (c) { if (!perQuality[c.quality]) perQuality[c.quality] = c; });
         return FOLLOW_QUALITIES.map(function (q) { return perQuality[q]; })
             .filter(function (c) { return !!c; });
     }
@@ -2218,7 +2227,11 @@
             // row, and a retry only when there is no second row to try instead —
             // so 1080p + 720p costs two popups, never three (build 25).
             var budget = { retries: cands.length > 1 ? 0 : 1 };
-            if (!cands.length) notes.push('no file links on the page');
+            if (!cands.length) {
+                notes.push(candStats.watchSkipped
+                    ? 'only the online player is linked here; this build follows download rows only'
+                    : 'no file links on the page');
+            }
             for (var i = 0; i < cands.length && made.length < 2; i++) {
                 var got = null;
                 try { got = await resolveFilePage(cands[i], pageUrl, budget); }
@@ -2238,8 +2251,11 @@
             //    address are not followed at all: that is the page's own player link,
             //    not a file, and it has been empty site-wide since 2026-12-18 (§25).
             //    One honest source beats three that answer with a web page.
-            trace('b' + BUILD + ' links=' + links.length + ' following=' + FOLLOW_QUALITIES.join('/') +
-                  'p candidates=' + cands.length + ' captchas=' + solveCount +
+            trace('b' + BUILD + ' links=' + links.length +
+                  ' following=' + (cands.map(function (c) { return c.quality; }).join('/') || '-') +
+                  'p candidates=' + cands.length +
+                  (candStats.watchSkipped ? ' watch-skipped=' + candStats.watchSkipped : '') +
+                  ' captchas=' + solveCount +
                   ' unlocked=' + made.length +
                   (notes.length ? ' notes=' + notes.join(' · ') : ''));
 
