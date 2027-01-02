@@ -1063,9 +1063,12 @@
               var tag = (anchor.match(/^<a\b[^>]*>/i) || [])[0] || '';
               var link = pageUrl(attr(tag, 'href'), page);
               // Only an FSL-labeled known media host; never emit landing pages.
-              if (/\bFSL(?:v\d+)?\b/i.test(label) && /^https:\/\/(?:[a-z0-9-]+\.)*r2\.(?:cloudflarestorage\.com|dev)\//i.test(link) && !seenStreams[link]) {
+              var fslName = label.match(/\b(FSL(?:v\d+)?)\s+Server\b/i);
+              var knownFslHost = /^https:\/\/(?:[a-z0-9-]+\.)*r2\.(?:cloudflarestorage\.com|dev)\//i.test(link) ||
+                /^https:\/\/ddl\d+\.cloudserver-\d+\.workers\.dev\//i.test(link);
+              if (fslName && knownFslHost && !seenStreams[link]) {
                 seenStreams[link] = true;
-                found.push(new StreamResult({url:link, source:streamLabel('HubCloud / FSL Server', quality, size), quality:quality, headers:{Referer:page}}));
+                found.push(new StreamResult({url:link, source:streamLabel('H-Direct / ' + fslName[1] + ' Server', quality, size), quality:quality, headers:{Referer:page}}));
               }
               var pix = link.match(/^https:\/\/pixeldrain\.dev\/u\/([A-Za-z0-9]+)\/?(?:[?#].*)?$/i);
               if (/PixelServer/i.test(label) && pix && pixelIds.indexOf(pix[1]) < 0) pixelIds.push(pix[1]);
@@ -1077,7 +1080,7 @@
                 var info = JSON.parse(String(res.body || ''));
                 if (!info || info.success !== true || info.can_download === false || !/^video\//i.test(String(info.mime_type || ''))) return;
                 var link = 'https://pixeldrain.dev/api/file/' + id;
-                if (!seenStreams[link]) { seenStreams[link] = true; found.push(new StreamResult({url:link, source:streamLabel('HubCloud / PixelServer', quality, sizeFromBytes(info.size) || size), quality:quality})); }
+                if (!seenStreams[link]) { seenStreams[link] = true; found.push(new StreamResult({url:link, source:streamLabel('H-Direct / PixelServer', quality, sizeFromBytes(info.size) || size), quality:quality})); }
               } catch (error) { console.error('HubCloud PixelServer check failed: ' + String(error)); }
             }));
           } catch (error) {
@@ -1106,7 +1109,7 @@
           // FSL first, then PixelServer, other direct links, then V-Drive.
           function sourceRank(stream) {
             var name = String(stream.source || '');
-            if (/^HubCloud\b/i.test(name)) return /FSL Server/i.test(name) ? 4 : 5;
+            if (/^(?:HubCloud|H-Direct)\b/i.test(name)) return /FSL(?:v\d+)? Server/i.test(name) ? 4 : 5;
             if (/^V-Drive\b/i.test(name)) return 3;
             if (/FSL Server/i.test(name)) return 0;
             if (/PixelServer/i.test(name)) return 1;
