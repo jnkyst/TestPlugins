@@ -1405,6 +1405,39 @@
         return '';
     }
 
+    // Buzz share pages are HTML, not video streams. Only emit a direct
+    // HTTPS video URL explicitly exposed by the page; never emit the share
+    // page itself or attempt to bypass an interactive security challenge.
+    async function resolveHCloudBuzz(html) {
+        var anchors = String(html || '').match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+        var urls = [];
+        anchors.forEach(function (a) {
+            if (!/\bbuzz\s+server\b/i.test(text(a))) return;
+            var tag = (a.match(/^<a\b[^>]*>/i) || [])[0] || '';
+            var href = attr(tag, 'href');
+            if (/^https:\/\/(?:www\.)?fuckingfast\.net\/[A-Za-z0-9_-]+\/?$/i.test(href) && urls.indexOf(href) < 0) urls.push(href);
+        });
+        var results = await Promise.all(urls.slice(0, 2).map(async function (url) {
+            try {
+                var response = await withTimeout(safeGet(url, { 'Accept': 'text/html,application/xhtml+xml' }), 12000, 'Buzz request timed out');
+                if (!response || (response.status && (response.status < 200 || response.status >= 300))) return null;
+                var body = String(response.body || '');
+                var match = body.match(/window\.open\s*\(\s*["'](https:\/\/[^"'\s<>]+)["']/i) ||
+                    body.match(/<(?:source|video)\b[^>]*\bsrc=["'](https:\/\/[^"'\s<>]+)["']/i);
+                if (!match) return null;
+                var direct = decode(match[1]);
+                // Only file endpoints on this host family, not redirects or ads.
+                if (!/^https:\/\/(?:[a-z0-9-]+\.)*fuckingfast\.net\/[^\s]+/i.test(direct)) return null;
+                if (!/(?:\.(?:mp4|mkv|m3u8)(?:[?#]|$)|\/dl\/)/i.test(direct)) return null;
+                return {label: 'Buzz', url: direct, server: 'buzz', referer: url};
+            } catch (error) {
+                console.error('H-Cloud Buzz unavailable: ' + String(error));
+                return null;
+            }
+        }));
+        return results.filter(function (item) { return !!item; });
+    }
+
     async function resolveVCloud(pageUrlValue, quality, referer) {
         var page = pageUrlValue;
         var firstHtml = await safeGet(page, {
@@ -1417,6 +1450,7 @@
         }
 
         var html = String(firstHtml.body || '');
+        var serverHtml = html;
         var size = sizeFromHtml(html);
         var streams = [];
 
@@ -1439,6 +1473,7 @@
 
                 if (second && second.status >= 200 && second.status < 300) {
                     var secondHtml = String(second.body || '');
+                    serverHtml = secondHtml;
                     var nested = extractServerLinks(secondHtml);
 
                     nested.servers.forEach(function (entry) {
@@ -1450,6 +1485,11 @@
                     if (nested.servers.length) page = next;
                 }
             }
+        }
+
+        if (isHCloud(pageUrlValue)) {
+            var buzz = await resolveHCloudBuzz(serverHtml);
+            buzz.forEach(function (item) { streams.push(item); });
         }
 
         return {
@@ -2093,7 +2133,7 @@
                                 url: server.url,
                                 source: label,
                                 quality: quality,
-                                headers: { Referer: cloud.referer }
+                                headers: { Referer: server.referer || cloud.referer }
                             }));
                         });
                     } catch (error) {
@@ -2128,7 +2168,7 @@
                                 single.size
                             ),
                             quality: initialQuality,
-                            headers: { Referer: single.referer }
+                            headers: { Referer: server.referer || single.referer }
                         }));
                     });
 
