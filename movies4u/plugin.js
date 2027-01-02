@@ -686,8 +686,7 @@ var section = page.html.slice(h.end, i + 1 < pageHeads.length ? pageHeads[i + 1]
 var links = anchorsIn(section)
 .map(function (a) { return anchorHref(a, page.group.url); })
 .filter(function (url) {
-return /^https:\/\/(?:www\.)?hubcloud\.(?:pw|mov)\/drive\//i.test(url) ||
-/^https:\/\/(?:www\.)?gdflix\.(?:vip|io)\/file\//i.test(url);
+return isHubCloud(url) || isHubDrive(url) || isGdflix(url);
 });
 
 // Preserve explicitly labelled versions as separate episode entries.
@@ -702,8 +701,7 @@ if (!foundEpisode) {
 var links = anchorsIn(page.html)
 .map(function (a) { return anchorHref(a, page.group.url); })
 .filter(function (url) {
-return /^https:\/\/(?:www\.)?hubcloud\.(?:pw|mov)\/drive\//i.test(url) ||
-/^https:\/\/(?:www\.)?gdflix\.(?:vip|io)\/file\//i.test(url);
+return isHubCloud(url) || isHubDrive(url) || isGdflix(url);
 });
 // Multi-file pages without recognizable episode headings must not be
 // merged into Episode 1: they can contain unrelated bonus clips.
@@ -900,6 +898,7 @@ return match ? decode(match[1]).trim() : '';
 }
 
 function nextHost(url) {
+if (isHubDrive(url)) return true;
 if (/^https:\/\/(?:www\.)?vcloud\.beer\//i.test(url)) return true;
 if (isFastDl(url)) return true;
 if (/^https:\/\/m4ulinks\.[a-z]+\/number\/\d+/i.test(url)) return true;
@@ -1023,6 +1022,10 @@ throw new Error('V-Drive link not ready');
 // URLs for the file, which the player can stream directly.
 function isHubCloud(url) {
 return /^https:\/\/(?:www\.)?hubcloud\.(?:pw|mov)\/drive\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
+}
+
+function isHubDrive(url) {
+return /^https:\/\/(?:www\.)?hubdrive\.blog\/file\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
 }
 
 // Combined episode packs (e.g. "Episodes: 13-17") are uploaded as
@@ -1159,14 +1162,22 @@ function isGdflix(url) {
 return /^https:\/\/(?:www\.)?gdflix\.(?:vip|io)\/file\/[A-Za-z0-9_-]+\/?(?:\?.*)?$/i.test(url || '');
 }
 
-async function resolveGdflix(shareUrl) {
+async function resolveGdflix(shareUrl, metadata) {
 var html = await get(shareUrl);
+var size = html.match(/\b(?:file\s*)?size\s*[:\-]\s*([\d.,]+\s*(?:TB|GB|MB|KB|B))\b/i);
+if (metadata && size) metadata.size = size[1].replace(/\s+/g, ' ').toUpperCase();
 
 if (isArchiveFile(html)) {
 throw new Error('Archive pack (ZIP) cannot be streamed');
 }
 
 var urls = [];
+// Only accept explicit links recognized as media, including R2 links
+// without a filename extension; ignore login and ad redirect buttons.
+anchorsIn(html.replace(/<!--[\s\S]*?-->/g, '')).forEach(function (anchor) {
+var u = anchorHref(anchor, shareUrl);
+if (mediaUrl(u) && urls.indexOf(u) < 0) urls.push(u);
+});
 var re = /https?:\/\/[^\s"'<>]+\.(?:mp4|m3u8|mkv)(?:\?[^\s"'<>]*)?/gi;
 var m;
 
@@ -1232,8 +1243,10 @@ var vdriveCandidates = [];
 var gdflixCandidates = [];
 
 function addStream(streamUrl, source, quality, headers) {
-if (!streamUrl || seenStreams[streamUrl]) return;
-seenStreams[streamUrl] = true;
+var family = /^HubDrive\b/i.test(source) ? 'hubdrive' : /^GDFlix\b/i.test(source) ? 'gdflix' : 'other';
+var streamKey = family + ':' + streamUrl;
+if (!streamUrl || seenStreams[streamKey]) return;
+seenStreams[streamKey] = true;
 found.push(new StreamResult({
 url: streamUrl,
 source: source,
@@ -1270,6 +1283,20 @@ return;
 }
 
 quality = qualityFrom(html, quality);
+
+// HubDrive can point to the same HubCloud file; retain its source label.
+if (isHubDrive(page)) {
+var hubDriveLinks = extractLinks(html, page).filter(isHubCloud);
+for (var hd = 0; hd < Math.min(hubDriveLinks.length, 2); hd++) {
+try {
+var hdResults = await resolveHubCloud(hubDriveLinks[hd]);
+hdResults.forEach(function (entry) {
+addStream(entry.url, 'HubDrive / ' + entry.source + ' (' + quality + (entry.size ? ' · ' + entry.size : '') + ')', quality);
+});
+} catch (error) { failures++; console.error('HubDrive resolve failed: ' + String(error)); }
+}
+return;
+}
 
 // HubCloud / GDFlix share pages are resolved to direct file URLs
 // instead of being scanned for more links.
@@ -1308,9 +1335,10 @@ return;
 
 if (isGdflix(page)) {
 try {
-var gdUrls = await resolveGdflix(page);
+var gdMetadata = {};
+var gdUrls = await resolveGdflix(page, gdMetadata);
 gdUrls.forEach(function (u) {
-addStream(u, 'GDFlix (' + quality + ')', quality);
+addStream(u, 'GDFlix (' + quality + (gdMetadata.size ? ' · ' + gdMetadata.size : '') + ')', quality, { Referer: page });
 });
 } catch (error) {
 if (/Archive pack/i.test(String(error))) {
@@ -1376,7 +1404,7 @@ if (!vdriveCandidates.some(function (candidate) { return candidate.url === link;
 vdriveCandidates.push({ url: link, quality: linkQuality });
 }
 } else if (isGdflix(link)) {
-// GDFlix is only a backup: HubCloud on the same page is preferred.
+// Retain GDFlix as an additional source alongside HubCloud.
 if (!gdflixCandidates.some(function (candidate) { return candidate.url === link; })) {
 gdflixCandidates.push({ url: link, quality: linkQuality });
 }
@@ -1429,14 +1457,11 @@ var validLinks = episodeLinks.filter(function (entry) {
 return entry && (nextHost(entry.url) || isVDrive(entry.url));
 });
 
-// Remove secondary mirrors before limiting, so they do not crowd out
-// different qualities. Reserve one slot per quality before filling the rest.
-if (validLinks.some(function (entry) { return isHubCloud(entry.url); })) {
-validLinks = validLinks.filter(function (entry) { return !isGdflix(entry.url); });
-}
+// Reserve one slot per host and quality before filling the remainder.
 var qualityFirst = [], remaining = [], seenQuality = {};
 validLinks.forEach(function (entry) {
-var key = String(entry.quality || 'Auto').toUpperCase();
+var hostType = isHubCloud(entry.url) ? 'hubcloud' : isHubDrive(entry.url) ? 'hubdrive' : isGdflix(entry.url) ? 'gdflix' : 'other';
+var key = hostType + ':' + String(entry.quality || 'Auto').toUpperCase();
 if (!seenQuality[key]) {
 seenQuality[key] = true;
 qualityFirst.push(entry);
@@ -1460,15 +1485,16 @@ vdriveCandidates.push({ url: url, quality: 'Auto' });
 await scan(url, 0, initialQuality);
 }
 
-// GDFlix is tried only when HubCloud produced nothing.
-if (!found.length && gdflixCandidates.length) {
-var gdFallback = gdflixCandidates.slice(0, 4);
+// Resolve GDFlix alongside the other sources, when direct links exist.
+if (gdflixCandidates.length) {
+var gdFallback = gdflixCandidates.slice(0, 8);
 for (var g = 0; g < gdFallback.length; g++) {
 try {
-var gdUrls = await resolveGdflix(gdFallback[g].url);
+var gdMeta = {};
+var gdUrls = await resolveGdflix(gdFallback[g].url, gdMeta);
 gdUrls.forEach(function (u) {
 var label = String(gdFallback[g].quality || 'Auto');
-addStream(u, 'GDFlix (' + label + ')', label);
+addStream(u, 'GDFlix (' + label + (gdMeta.size ? ' · ' + gdMeta.size : '') + ')', label, { Referer: gdFallback[g].url });
 });
 } catch (error) {
 if (/Archive pack/i.test(String(error))) {
