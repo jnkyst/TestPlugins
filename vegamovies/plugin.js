@@ -1859,6 +1859,30 @@
 
                 seenPages[page] = true;
 
+                // HubCloud reached through a movie's index must use the same
+                // server-aware resolver as an episode, not generic V-Cloud
+                // scanning (which mislabels the results).
+                if (isHCloud(page)) {
+                    try {
+                        var hub = await withTimeout(resolveVCloud(page, quality, page), 75000, 'H-Direct request timed out');
+                        hub.servers.forEach(function (server) {
+                            if (seenStreams[server.url]) return;
+                            seenStreams[server.url] = true;
+                            found.push(new StreamResult({
+                                url: server.url,
+                                source: labelWithSize('H-Direct / ' + server.label + ' (' + quality + ')', hub.size),
+                                quality: quality,
+                                headers: { Referer: server.referer || hub.referer }
+                            }));
+                        });
+                        if (!hub.servers.length) failures++;
+                    } catch (error) {
+                        failures++;
+                        console.error('H-Direct resolution failed: ' + String(error));
+                    }
+                    return;
+                }
+
                 if (isFilepress(page)) {
                     try {
                         var filepressVideo = await resolveFilepress(page);
@@ -2106,7 +2130,7 @@
                     var quality = String(entry.quality || 'Auto');
 
                     try {
-                        var cloudName = isHCloud(entry.url) ? 'H-Cloud' : 'V-Cloud';
+                        var cloudName = isHCloud(entry.url) ? 'H-Direct' : 'V-Cloud';
                         var cloud = await withTimeout(
                             resolveVCloud(entry.url, quality, url),
                             75000,
@@ -2148,7 +2172,7 @@
             } else if (isVDrive(url)) {
                 vdriveCandidates.push({ url: url, quality: 'Auto' });
             } else if (isVCloud(url) || isHCloud(url)) {
-                var singleCloudName = isHCloud(url) ? 'H-Cloud' : 'V-Cloud';
+                var singleCloudName = isHCloud(url) ? 'H-Direct' : 'V-Cloud';
                 // A single V-Cloud page: pull its FSL / FSLv2 / Pixel mirrors.
                 try {
                     var single = await withTimeout(
@@ -2226,7 +2250,7 @@
 
                     function hostRank(stream) {
                         var source = String(stream.source || '');
-                        return /^V-Cloud\b/i.test(source) ? 0 : /^V-Drive\b/i.test(source) ? 1 : /^H-Cloud\b/i.test(source) ? 2 : 3;
+                        return /^V-Cloud\b/i.test(source) ? 0 : /^V-Drive\b/i.test(source) ? 1 : /^H-(?:Cloud|Direct)\b/i.test(source) ? 2 : 3;
                     }
                     var hostOrder = hostRank(a) - hostRank(b);
                     if (hostOrder) return hostOrder;
