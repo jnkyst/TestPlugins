@@ -430,7 +430,7 @@
       anchors.forEach(function (a) {
         var tag = (a.match(/^<a\b[^>]*>/i) || [])[0] || '';
         var link = pageUrl(attr(tag, 'href'), seriesUrl);
-        if (!/^https:\/\/(?:www\.)?nexdrive\.beer\//i.test(link)) return;
+        if (!/^https:\/\/(?:www\.)?nexdrive\.(?:beer|baby)\//i.test(link)) return;
         var label = text(a);
         if (!/v\s*-?\s*cloud|download\s*now|episode\s*links/i.test(label)) return;
         if (!groups.some(function (g) { return g.url === link; })) groups.push({url:link, season:season, quality:q[1].toUpperCase(), start:range ? Number(range[1]) : 0, end:range ? Number(range[2]) : 0});
@@ -635,7 +635,7 @@
   function nextHost(url) {
     if (/^https:\/\/(?:www\.)?vcloud\.(?:beer|my)\//i.test(url)) return true;
     // Ignore NexDrive navigation/category pages, which contain unrelated files.
-    return /^https:\/\/(?:www\.)?nexdrive\.beer\/genxfm\d+\/?(?:[?#].*)?$/i.test(url);
+    return /^https:\/\/(?:www\.)?nexdrive\.(?:beer|baby)\/genxfm\d+\/?(?:[?#].*)?$/i.test(url);
   }
 
   function qualityFrom(html, fallback) {
@@ -1065,7 +1065,7 @@
               // Only an FSL-labeled known media host; never emit landing pages.
               var fslName = label.match(/\b(FSL(?:v\d+)?)\s+Server\b/i);
               var knownFslHost = /^https:\/\/(?:[a-z0-9-]+\.)*r2\.(?:cloudflarestorage\.com|dev)\//i.test(link) ||
-                /^https:\/\/ddl\d+\.cloudserver-\d+\.workers\.dev\//i.test(link);
+                /^https:\/\/ddl\d+\.(?:cloudserver-\d+|xajad43001)\.workers\.dev\//i.test(link);
               if (fslName && knownFslHost && !seenStreams[link]) {
                 seenStreams[link] = true;
                 found.push(new StreamResult({url:link, source:streamLabel('H-Direct / ' + fslName[1] + ' Server', quality, size), quality:quality, headers:{Referer:page}}));
