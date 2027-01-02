@@ -1344,6 +1344,15 @@ var DRIVE_HOST = /^https?:\/\/(?:www\.)?hubcloud\.[a-z]+\/drive\//i;
 var GENERATE_HOST = /^https?:\/\/gamerxyt\.com\/hubcloud\.php\?/i;
 var BOX_HOST = /^https?:\/\/(?:www\.)?hubcloud\.[a-z]+\/box\//i;
 
+// Buzz Server: the file host HubCloud lists next to MGT.
+var BUZZ_HOST = /^https?:\/\/(?:www\.)?fuckingfast\.[a-z]+\/([A-Za-z0-9]+)/i;
+
+// Set when a file's only servers turned out to be behind a Cloudflare
+// challenge, so an empty answer can say why instead of guessing.
+var buzzChallenged = false;
+var BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+'(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
 // Download-only hosts this version recognises but cannot resolve.
 var BLOCKED_HOST =
 /^https?:\/\/(?:www\.)?(?:greenmotors\.[a-z]+|hubstream\.[a-z]+|hdstream4u\.[a-z]+|vidaraa\.[a-z]+)\//i;
@@ -2831,7 +2840,7 @@ return match ? decode(match[0]) : '';
 
 // The generated page lists one button per server for the same file,
 // so every server can be offered as its own stream with the file size.
-var SERVER_ORDER = ['FSL Server', 'FSLv2 Server', 'Pixel Server', 'HubCloud Server'];
+var SERVER_ORDER = ['FSL Server', 'FSLv2 Server', 'Pixel Server', 'Buzz Server', 'HubCloud Server'];
 
 // A direct file button: hubcloud's generated page now often hands the
 // file itself out (a worker host), with the name and size in the
@@ -2969,6 +2978,98 @@ return true;
 } catch (error) {
 return true;
 }
+}
+
+// Response headers are not part of the http_get contract the way the
+// body is, so read whatever shape the wrapper hands over.
+function headerValue(response, name) {
+var headers = response && response.headers;
+
+if (!headers) return '';
+
+name = String(name).toLowerCase();
+
+if (typeof headers.get === 'function') {
+var got = headers.get(name);
+return got ? String(got) : '';
+}
+
+if (Array.isArray(headers)) {
+for (var i = 0; i < headers.length; i++) {
+var pair = headers[i];
+
+if (pair && String(pair[0] || '').toLowerCase() === name) return String(pair[1] || '');
+}
+
+return '';
+}
+
+for (var key in headers) {
+if (String(key).toLowerCase() === name) return String(headers[key] || '');
+}
+
+return '';
+}
+
+// Buzz Server (fuckingfast) never writes the file into its page: its own
+// DOWNLOAD button posts to /f/<id>/go and the answer carries the real
+// link in an HX-Redirect header. The host also sits behind a Cloudflare
+// challenge, and a challenged request has no file behind it — so the row
+// is only listed when a link comes back that really serves bytes.
+async function resolveBuzz(url, quality, size) {
+var match = String(url || '').match(BUZZ_HOST);
+
+if (!match) return null;
+
+var host = (String(url).match(/^https?:\/\/[^\/]+/i) || [])[0];
+var id = match[1];
+var page = host + '/f/' + id;
+
+var response = await withTimeout(
+http_get(host + '/f/' + id + '/go', {
+'User-Agent': BROWSER_UA,
+'hx-request': 'true',
+'cache-control': 'no-cache',
+'pragma': 'no-cache',
+'Accept': '*/*',
+'Referer': page
+}),
+TIMEOUT.page,
+url
+);
+
+if (!response) return null;
+
+var body = String(response.body || '');
+var status = Number(response.status) || 0;
+var direct = headerValue(response, 'hx-redirect');
+
+if (!/^https?:\/\//i.test(direct)) {
+direct = (body.match(/https?:\/\/[^\s"'<>\\]+\.(?:mkv|mp4)(?:\?[^\s"'<>\\]*)?/i) || [])[0] || '';
+}
+
+if (!direct) {
+var challenged = /just a moment|cf-mitigated|challenge/i.test(body) || status === 403;
+
+if (challenged) buzzChallenged = true;
+
+log('buzz: no direct link (HTTP ' + status + ')' +
+(challenged ? ' \u2013 Cloudflare challenge' : ''));
+
+return null;
+}
+
+if (!(await fileIsPlayable(direct))) {
+log('buzz: link answered no video bytes');
+
+return null;
+}
+
+return {
+url: direct,
+quality: quality,
+source: labelWithSize('Buzz Server', size, quality)
+};
 }
 
 // Parse every "Download [.. Server]" button of a generated page.
@@ -3117,6 +3218,32 @@ source: labelWithSize('Pixel Server', size || pixel.size, label)
 } catch (error) {
 // A dead or non-video pixel mirror is simply left out.
 reportError('Pixel mirror skipped: ' + String(error));
+}
+}
+
+// "Download [Buzz Server]" sits next to the direct buttons. It is a
+// file host, not an ad, so it is asked for its own link — but only
+// two of them, and only when one actually comes back.
+var buzzLinks = [];
+
+for (var z = 0; z < anchors.length; z++) {
+var buzzOpen = (anchors[z].match(/^<a\b[^>]*>/i) || [])[0] || '';
+var buzzHref = decode(attr(buzzOpen, 'href'));
+var buzzLabel = text(anchors[z]);
+
+if (!buzzHref || !BUZZ_HOST.test(buzzHref) || !/buzz/i.test(buzzLabel)) continue;
+if (buzzLinks.indexOf(buzzHref) >= 0) continue;
+
+buzzLinks.push(buzzHref);
+}
+
+for (var bz = 0; bz < buzzLinks.length && bz < 2; bz++) {
+try {
+var buzzRow = await resolveBuzz(buzzLinks[bz], label, size);
+
+if (buzzRow) streams.push(buzzRow);
+} catch (error) {
+reportError('Buzz mirror skipped: ' + String(error && error.message || error));
 }
 }
 
@@ -3742,6 +3869,9 @@ async function loadStreams(url, callback) {
 try {
 url = String(url || '').trim();
 
+// A fresh answer starts with no assumption about which door is closed.
+buzzChallenged = false;
+
 // An episode link may carry the episode's own HubDrive file after a
 // "#h=" marker (added by seriesEpisodes): the player stream and the
 // file servers are then both offered.
@@ -4225,8 +4355,12 @@ return callback({
 success: false,
 errorCode: 'UNKNOWN_ERROR',
 message: STREAM_SOURCE === 'hubdrive'
-? 'This post has no HubDrive file link (only player links, which ' +
-  'are turned off). Open the post on the website instead.'
+? buzzChallenged
+  ? 'HubCloud is serving this file only on Buzz Server, which sits ' +
+    'behind a Cloudflare check the app cannot pass. Open the post on ' +
+    'the website instead.'
+  : 'This post has no HubDrive file link (only player links, which ' +
+    'are turned off). Open the post on the website instead.'
 : blocked
 ? 'This post only offers download links on ad-gated hosts ' +
   '(greenmotors / hdstream4u / hubstream), which cannot be ' +
