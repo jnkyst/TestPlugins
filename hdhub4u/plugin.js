@@ -94,6 +94,14 @@ var SHORT_TITLES = false; // false = keep the full scene-style titles
 //   'all'       = both
 var STREAM_SOURCE = 'hubdrive';
 
+// "Buzz Server" (fuckingfast) rows. The host sits behind a Cloudflare
+// edge and can be slow to answer, so it has its own short timeout and is
+// dropped for a while after one bad answer instead of being retried on
+// every file of a post.
+var ENABLE_BUZZ = true;
+var BUZZ_TIMEOUT = 6000;
+var BUZZ_RETRY_MS = 3 * 60 * 1000;
+
 // false = one "Auto" row per stream: SkyStream then reads the HLS
 //         master itself, so the player gets a Quality tab (Auto /
 //         1080P / 720P) and keeps every audio track and subtitle.
@@ -1345,11 +1353,15 @@ var GENERATE_HOST = /^https?:\/\/gamerxyt\.com\/hubcloud\.php\?/i;
 var BOX_HOST = /^https?:\/\/(?:www\.)?hubcloud\.[a-z]+\/box\//i;
 
 // Buzz Server: the file host HubCloud lists next to MGT.
-var BUZZ_HOST = /^https?:\/\/(?:www\.)?fuckingfast\.[a-z]+\/([A-Za-z0-9]+)/i;
+var BUZZ_HOST = /^https?:\/\/(?:www\.)?fuckingfast\.[a-z]+\/(?:f\/)?([A-Za-z0-9]{6,})/i;
 
 // Set when a file's only servers turned out to be behind a Cloudflare
 // challenge, so an empty answer can say why instead of guessing.
 var buzzChallenged = false;
+
+// Until this moment the Buzz host is not asked again: one timeout must
+// not cost a request per file.
+var buzzDownUntil = 0;
 var BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
 '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
@@ -3011,59 +3023,201 @@ if (String(key).toLowerCase() === name) return String(headers[key] || '');
 return '';
 }
 
-// Buzz Server (fuckingfast) never writes the file into its page: its own
-// DOWNLOAD button posts to /f/<id>/go and the answer carries the real
-// link in an HX-Redirect header. The host also sits behind a Cloudflare
-// challenge, and a challenged request has no file behind it — so the row
-// is only listed when a link comes back that really serves bytes.
-async function resolveBuzz(url, quality, size) {
-var match = String(url || '').match(BUZZ_HOST);
+// Buzz Server (fuckingfast) hides the file behind a Cloudflare edge and
+// hands the real link out to its own DOWNLOAD button only: that button
+// posts /f/<id>/go and the answer carries the file in an HX-Redirect
+// header. The page also embeds a link for some files. Both are tried, in
+// that order, and nothing is listed unless the result really serves
+// bytes - a challenged request has no file behind it.
+function buzzLinkFrom(value) {
+var v = String(value || '').trim();
 
-if (!match) return null;
+if (!v) return '';
 
-var host = (String(url).match(/^https?:\/\/[^\/]+/i) || [])[0];
-var id = match[1];
-var page = host + '/f/' + id;
+// A relative answer ("/dl/abc/file.mkv") is normal too.
+if (v.charAt(0) === '/') return v;
 
+return /^https?:\/\//i.test(v) ? v : '';
+}
+
+function buzzDirectFrom(body, page) {
+var source = String(body || '');
+
+// JSON answers put it under a plain key.
+var json = source.match(/"(?:url|link|download|direct_?link)"\s*:\s*"([^"]+)"/i);
+
+if (json) {
+var fromJson = buzzLinkFrom(json[1].replace(/\\\//g, '/'));
+
+if (fromJson) return fromJson;
+}
+
+// Otherwise the file is written into the page or into a script.
+var found = source.match(
+/https?:\/\/[^\s"'<>\\]+\.(?:mkv|mp4|m4v|avi)(?:\?[^\s"'<>\\]*)?/i
+);
+
+if (found) return found[0].replace(/&amp;/g, '&');
+
+// Last shape: a "go"/"download" href on the page.
+var href = source.match(/href=["']([^"']*\/(?:dl|download|f)\/[^"']+)["']/i);
+
+if (href) {
+var raw = buzzLinkFrom(decode(href[1]).replace(/&amp;/g, '&'));
+
+if (raw) return raw.charAt(0) === '/' ? page + raw : raw;
+}
+
+return '';
+}
+
+// fileIsPlayable() answers "true" when the check itself fails, which is
+// right when it guards a button on a page we already trust. A link that
+// came out of another host is different: if it cannot be checked, or the
+// answer is not file bytes, it is not listed.
+async function fileServesVideo(url) {
+try {
 var response = await withTimeout(
-http_get(host + '/f/' + id + '/go', {
-'User-Agent': BROWSER_UA,
-'hx-request': 'true',
-'cache-control': 'no-cache',
-'pragma': 'no-cache',
-'Accept': '*/*',
-'Referer': page
-}),
+http_get(url, { 'User-Agent': BROWSER_UA, Range: 'bytes=0-2047' }),
 TIMEOUT.page,
 url
 );
 
-if (!response) return null;
+if (!response) return false;
 
-var body = String(response.body || '');
 var status = Number(response.status) || 0;
-var direct = headerValue(response, 'hx-redirect');
 
-if (!/^https?:\/\//i.test(direct)) {
-direct = (body.match(/https?:\/\/[^\s"'<>\\]+\.(?:mkv|mp4)(?:\?[^\s"'<>\\]*)?/i) || [])[0] || '';
+if (status && (status < 200 || status >= 400)) return false;
+
+var head = String(response.body || '').slice(0, 300).trim();
+
+if (/^[{[]/.test(head) && /error|exceeded|not found|forbidden|invalid/i.test(head)) return false;
+if (/^<(!doctype|html|\?xml)/i.test(head)) return false;
+
+return true;
+} catch (error) {
+return false;
+}
+}
+
+async function buzzRequest(url, headers, body) {
+// Some wrappers expose a POST; when they do, that is what the site's own
+// button sends. Otherwise the same endpoint is asked with GET, which the
+// host answers the same way. An empty body is still a POST.
+if (typeof http_post === 'function') {
+try {
+return await withTimeout(
+http_post(url, headers, body),
+6000,
+url
+);
+} catch (error) {
+// Fall through to GET.
+}
+}
+
+return await withTimeout(http_get(url, headers), 6000, url);
+}
+
+async function resolveBuzz(url, quality, size) {
+if (!ENABLE_BUZZ) return null;
+if (Date.now() < buzzDownUntil) return null;
+
+var match = String(url || '').match(BUZZ_HOST);
+
+if (!match) return null;
+
+// The host is assumed unreachable until one answer proves otherwise: a
+// post lists nine files, and none of them may each pay a timeout.
+buzzDownUntil = Date.now() + BUZZ_RETRY_MS;
+
+var buzzTimeout = Math.min(TIMEOUT.page, BUZZ_TIMEOUT);
+
+var host = (String(url).match(/^https?:\/\/[^\/]+/i) || [])[0];
+var id = match[1];
+var page = host + '/f/' + id;
+var headers = {
+'User-Agent': BROWSER_UA,
+'Accept': '*/*',
+'Accept-Language': 'en-US,en;q=0.9',
+'Referer': page,
+'Origin': host
+};
+
+var direct = '';
+var note = '';
+
+// 1. The DOWNLOAD button.
+try {
+var response = await buzzRequest(page + '/go', Object.assign({}, headers, {
+'hx-request': 'true',
+'cache-control': 'no-cache',
+'pragma': 'no-cache',
+'HX-Request': 'true'
+}), '');
+
+if (response) {
+var status = Number(response.status) || 0;
+var body = String(response.body || '');
+var header = headerValue(response, 'hx-redirect') || headerValue(response, 'location');
+
+direct = /^https?:\/\//i.test(header) || header.charAt(0) === '/'
+? header
+: buzzDirectFrom(body, page);
+
+if (!direct) {
+note = 'HTTP ' + status +
+(/just a moment|cf-mitigated|challenge/i.test(body) || status === 403
+? ' \u2013 Cloudflare challenge'
+: '');
+}
+}
+} catch (error) {
+note = 'request failed: ' + String(error && error.message || error);
+
+// A host that does not answer is not asked again this session.
+if (/timed out|timeout|network|failed to fetch/i.test(note)) {
+buzzDownUntil = Date.now() + BUZZ_RETRY_MS;
+}
+}
+
+// 2. The page itself, for files that are written into it.
+if (!direct) {
+try {
+var pageResponse = await withTimeout(http_get(page, headers), buzzTimeout, url);
+var pageBody = String((pageResponse && pageResponse.body) || '');
+
+direct = buzzDirectFrom(pageBody, page);
+
+if (!direct && !note) {
+note = 'HTTP ' + (Number(pageResponse && pageResponse.status) || 0) + ', no link on the page';
+}
+} catch (error) {
+if (!note) note = 'page failed: ' + String(error && error.message || error);
+}
 }
 
 if (!direct) {
-var challenged = /just a moment|cf-mitigated|challenge/i.test(body) || status === 403;
+if (/challenge|403/i.test(note)) {
+buzzChallenged = true;
+buzzDownUntil = Date.now() + BUZZ_RETRY_MS;
+}
 
-if (challenged) buzzChallenged = true;
-
-log('buzz: no direct link (HTTP ' + status + ')' +
-(challenged ? ' \u2013 Cloudflare challenge' : ''));
+log('buzz: no direct link (' + (note || 'no link') + ')');
 
 return null;
 }
 
-if (!(await fileIsPlayable(direct))) {
+if (direct.charAt(0) === '/') direct = host + direct;
+
+if (!(await fileServesVideo(direct))) {
 log('buzz: link answered no video bytes');
 
 return null;
 }
+
+buzzDownUntil = 0;
+log('buzz: direct link found for ' + id);
 
 return {
 url: direct,
@@ -3221,10 +3375,12 @@ reportError('Pixel mirror skipped: ' + String(error));
 }
 }
 
-// "Download [Buzz Server]" sits next to the direct buttons. It is a
-// file host, not an ad, so it is asked for its own link — but only
-// two of them, and only when one actually comes back.
+// "Download [Buzz Server]" is asked for its own link only when this
+// page gave nothing else: it is the last door, not a second copy of the
+// rows that are already there, and asking it always costs a request.
 var buzzLinks = [];
+
+if (!streams.length) {
 
 for (var z = 0; z < anchors.length; z++) {
 var buzzOpen = (anchors[z].match(/^<a\b[^>]*>/i) || [])[0] || '';
@@ -3237,14 +3393,19 @@ if (buzzLinks.indexOf(buzzHref) >= 0) continue;
 buzzLinks.push(buzzHref);
 }
 
-for (var bz = 0; bz < buzzLinks.length && bz < 2; bz++) {
-try {
-var buzzRow = await resolveBuzz(buzzLinks[bz], label, size);
-
-if (buzzRow) streams.push(buzzRow);
-} catch (error) {
+var buzzRows = await Promise.all(
+buzzLinks.slice(0, 2).map(function (link) {
+return resolveBuzz(link, label, size).catch(function (error) {
 reportError('Buzz mirror skipped: ' + String(error && error.message || error));
-}
+
+return null;
+});
+})
+);
+
+buzzRows.forEach(function (row) {
+if (row) streams.push(row);
+});
 }
 
 streams.sort(function (a, b) {
